@@ -29,6 +29,8 @@ class FakeArduino:
         self.has_level_sensor = True
         self.check_at_center = False
         self.remaining_pct = None
+        self.level_raw = None
+        self.manual = None
         self.start_phase = 'dispensing'
         self.commands = []
 
@@ -60,10 +62,15 @@ class FakeArduino:
             command = frame['command']
             if command == 'GET_STATUS' and self.online:
                 active = self.job and self.job['phase'] in DEVICE_PHASES
-                safe = not active and not self.output_fault
+                manual_active = self.manual and self.manual['phase'] == 'running'
+                safe = not active and not manual_active and not self.output_fault
                 status = dict(v=1, seq=frame['seq'], session=frame['session'], event='STATUS',
                               ready=safe, safe=safe, max_total_g=4, job=self.job,
                               slots={'P1': dict(min_g=1, max_g=4, present=self.present)})
+                if self.level_raw is not None:
+                    status['level_raw'] = self.level_raw
+                if self.manual is not None:
+                    status['manual'] = self.manual
                 if self.check_at_center:
                     status['slots']['P1']['check_at_center'] = True
                 if not self.has_level_sensor:
@@ -83,6 +90,8 @@ class FakeArduino:
                 self.commands.append(deepcopy(frame))
                 if self.job and self.job['id'] == frame['job_id']:
                     self.job.update(phase='stopping')
+                if self.manual and self.manual['id'] == frame['job_id']:
+                    self.manual.update(phase='stopped')
         return len(data)
 
     def received(self, command):
@@ -218,6 +227,27 @@ class UartTests(unittest.TestCase):
         status = dict(ready=True, safe=True, max_total_g=4, job=None,
                       slots={'L1': dict(min_g=1, max_g=4, present=None, has_level_sensor=False)})
         with self.assertRaises(ValueError):
+            decode_status(status)
+
+    def test_level_raw_is_exposed_and_foreign_manual_is_stopped(self):
+        with self.board.lock:
+            self.board.level_raw = [5, 230]
+        self.until(lambda: self.client.get('/api/state').json['device']['level_raw'] == [5, 230])
+        rows = {item['id']: item for item in self.client.get('/api/state').json['slots']}
+        self.assertEqual(rows['L1']['sensor_raw'], 5)
+        self.assertEqual(rows['L2']['sensor_raw'], 230)
+        manual_id = 'a' * 32
+        with self.board.lock:
+            self.board.manual = dict(id=manual_id, phase='running', slot='L1', duration_ms=1000)
+        self.until(lambda: any(item['job_id'] == manual_id for item in self.board.received('STOP')))
+
+    def test_rejects_malformed_level_and_manual_status(self):
+        status = dict(ready=False, safe=True, max_total_g=None, job=None, slots={}, level_raw=[5, 1024])
+        with self.assertRaises(ValueError):
+            decode_status(status)
+        status['level_raw'] = [5, 230]
+        status['manual'] = dict(id='a' * 32, phase='running', slot='L1', duration_ms=1000)
+        with self.assertRaises(ValueError):  # running cannot claim the outputs are safe
             decode_status(status)
 
     def test_parallel_start_is_unique_and_uart_actual_is_saved(self):

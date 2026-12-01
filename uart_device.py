@@ -113,13 +113,32 @@ def decode_status(status):
         code = job.get('error_code')
         job = dict(id=job['id'], phase=job['phase'], items=items, current_slot=current, live_g=live,
                    error_code=(code if code in ERRORS else 'UNKNOWN') if isinstance(code, str) else None)
+    level_raw = status.get('level_raw')
+    if (level_raw is not None and (not isinstance(level_raw, list) or len(level_raw) != 2
+            or any(value is not None and (type(value) is not int or not 0 <= value <= 1023)
+                   for value in level_raw))):
+        raise ValueError('잘못된 수위 원시값')
+    manual = status.get('manual')
+    if manual is not None:
+        if (not isinstance(manual, dict) or not isinstance(manual.get('id'), str)
+                or re.fullmatch(r'[0-9a-f]{32}', manual['id']) is None
+                or manual.get('slot') not in SLOT_IDS
+                or manual.get('phase') not in ('running', 'completed', 'stopped', 'error')
+                or type(manual.get('duration_ms')) is not int
+                or not 0 <= manual['duration_ms'] <= 10000
+                or (manual['phase'] != 'error' and manual['duration_ms'] == 0)):
+            raise ValueError('잘못된 수동 시험 상태')
+        manual = {key: manual.get(key) for key in ('id', 'slot', 'phase', 'duration_ms', 'error_code')}
     active = job is not None and job['phase'] in DEVICE_PHASES
-    if ((active and status['safe']) or (not active and not status['safe'] and status.get('error_code') != 'OUTPUT')
+    manual_active = manual is not None and manual['phase'] == 'running'
+    if ((active and manual_active) or ((active or manual_active) and status['safe'])
+            or (not active and not manual_active and not status['safe'] and status.get('error_code') != 'OUTPUT')
             or (status['ready'] and (not status['safe'] or not slots or limit is None))):
         raise ValueError('장치의 준비/정지 상태가 작업 상태와 다릅니다.')
     code = status.get('error_code')
     return dict(ready=status['ready'], safe=status['safe'], max_total_g=limit,
-                slots=slots, job=job, error_code=code if isinstance(code, str) and code in ERRORS else None)
+                slots=slots, job=job, manual=manual, level_raw=level_raw,
+                error_code=code if isinstance(code, str) and code in ERRORS else None)
 
 
 class UartLink:

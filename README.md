@@ -2,6 +2,8 @@
 
 지능형 IoT 설계 8조의 스마트 양념 자동 계량 시스템을 위한 반응형 웹 앱입니다.
 
+**Mega 2560 현재 배선:** 새 [Mega 펌웨어와 로드셀 제외 시험 안내](firmware/hankkojip_mega/README.md)를 참고하세요. P1~P4는 ULN2003에 직접 연결하고 L1·L2는 릴레이로 구동합니다. USB Serial로 Pi와 통신하며 수위 원시값을 계속 측정합니다. 로드셀과 수위 기준이 아직 없는 현재 설정에서는 g 단위 실계량을 시작하지 않고, 별도 시간 기반 단독 시험을 사용할 수 있습니다. 아래 Uno·74HC595 설명은 기존 펌웨어에 적용됩니다.
+
 ## 현재 구현
 
 - 대시보드: 재료 슬롯, 저장한 레시피 수, 계량 횟수와 최근 이력
@@ -12,9 +14,9 @@
 - 계량: 최종 승인, 재료별 진행 표시, 중복 실행 방지, 중단과 결과 저장
 - 제조 이력: 목표 중량과 모의 계량값 또는 Arduino 실측값 비교
 
-**기본값은 모의 계량입니다.** 실계량은 Uno R3 또는 R4 펌웨어에 배선·보정값을 설정하고 Raspberry Pi에서 `DEVICE_MODE=uart`을 켜야 합니다. UART 모드에서는 Arduino가 보고한 중량을 저장합니다. AI를 설정한 경우에도 배합은 사용자가 검토하고 승인합니다. [보드별 설치·보정·동작 시험 안내](HARDWARE_INTEGRATION.md)
+**기본값은 모의 계량입니다.** 실제 g 단위 계량에는 로드셀·장치 배선과 실측 보정이 필요합니다. 현재 Mega 설정은 로드셀 제외 상태여서 무게 기반 제조를 허용하지 않습니다. AI를 설정한 경우에도 배합은 사용자가 검토하고 승인합니다. [Mega 안내](firmware/hankkojip_mega/README.md) · [기존 Uno 안내](HARDWARE_INTEGRATION.md)
 
-실계량 펌웨어는 74HC595 두 개를 통해 선택한 분말통의 5 V 스텝 모터·ULN2003을 구동합니다. 액체는 수위를 확인한 뒤 해당 펌프를 켭니다. 두 종류 모두 배출구의 공용 용기에 재료를 하나씩 담고 HX711 저울로 실측량을 계산합니다.
+기존 Uno 실계량 펌웨어는 74HC595 두 개를 통해 분말 모터를 구동하고 HX711로 실측량을 계산하는 구성입니다. Mega는 드라이버를 직접 제어하며 현재 로드셀 없이 시간 기반 시험만 지원합니다.
 
 초기 예시 재료는 슬롯마다 바꿀 수 있습니다. 분말·액체 유형은 슬롯에 고정하며, 액체도 g을 사용합니다. 데이터는 `data/demo.sqlite3`에 보관되고 서버를 재시작해도 유지됩니다. SQLite는 로컬 개발용이며 계획서의 MariaDB 연동은 후속 작업입니다.
 
@@ -38,12 +40,6 @@ PORT=5050 .venv/bin/python app.py
 
 `DATABASE_PATH` 환경변수로 다른 SQLite 파일 경로를 지정할 수 있습니다. 비밀정보를 담은 환경 파일과 로컬 DB는 Git 추적에서 제외합니다.
 
-이 작업 환경에서는 네트워크 제한으로 새 가상환경의 Flask 설치가 실패했습니다. 기존 IoT 환경의 Flask로 테스트를 수행했으며, 해당 환경이 있는 이 컴퓨터에서는 다음 명령도 사용할 수 있습니다.
-
-```sh
-/Users/jaewook/iot/VIOT/bin/python app.py
-```
-
 ## 사용 순서
 
 1. 재료 관리에서 슬롯 이름과 재료 상태를 확인합니다.
@@ -59,7 +55,7 @@ PORT=5050 .venv/bin/python app.py
 ```text
 app.py                Flask API, 서버 검증, 제조 작업과 SQLite 저장
 uart_device.py        UART 상태 메시지 검증과 Arduino 통신
-firmware/             Arduino Uno R3/R4 계량 스케치와 장치 설정
+firmware/             Mega 직접 구동과 기존 Uno 계량 스케치
 static/index.html     앱 레이아웃
 static/style.css      데스크톱·태블릿·모바일 스타일
 static/app.js         화면 전환, 입력, API 연동과 상태 조회
@@ -143,10 +139,10 @@ node --check static/app.js
 추가 의존성은 공식 Python `openai` SDK와 `.env` 로딩용 `python-dotenv`입니다. 서버와 같은 Python 환경에서 설치하세요.
 
 ```sh
-/Users/jaewook/iot/VIOT/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 # 프로젝트 루트 .env를 편집해 OPENAI_API_KEY에 실제 키를 입력하세요.
 # .env가 없는 새 설치에서는: cp .env.example .env
-/Users/jaewook/iot/VIOT/bin/python app.py
+.venv/bin/python app.py
 ```
 
 `OPENAI_MODEL`은 Responses API와 Structured Outputs를 지원하고 해당 계정에서 접근 가능한 모델 ID로 바꿉니다. 계획서의 후보 이름을 검증된 API ID로 사용하지 않습니다. 설정 변경 후 기존 서버를 재시작하세요. 서버는 실행 위치와 관계없이 프로젝트 루트의 `.env`에서 키·모델을 자동으로 읽습니다. 같은 이름의 터미널 환경변수가 있으면 환경변수가 우선합니다. 기존 값을 없애고 파일 설정을 사용하려면 `unset OPENAI_API_KEY OPENAI_MODEL`을 실행한 뒤 서버를 시작하세요. `.env`는 Git에서 제외되며 예제 파일에는 실제 키를 넣지 않습니다. 웹·앱에 키를 넣지 않습니다. 앱은 동일 서버 주소에 연결합니다.

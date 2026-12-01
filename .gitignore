@@ -4,3 +4,18 @@ __pycache__/
 .pytest_cache/
 data/
 .env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+storage_state.json
+
+# Local Arduino build output and development artifacts
+firmware/**/build/
+*.elf
+*.hex
+*.eep
+*.map
+.DS_Store

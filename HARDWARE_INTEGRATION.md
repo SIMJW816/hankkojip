@@ -1,5 +1,7 @@
 # 한꼬집 하드웨어 연동 정리
 
+> 이 문서는 기존 Uno + 74HC595 구성입니다. 현재 Mega 직접 배선과 USB 통신은 [Mega 펌웨어 안내](firmware/hankkojip_mega/README.md)를 따릅니다.
+
 이 문서는 Flask와 Arduino Uno R3/R4 펌웨어의 GPIO UART 설치 순서를 설명합니다. 저장소의 기본 설정은 모의 계량이며, 실제 배출에 필요한 핀·중량·시간은 장치 시험값으로 설정합니다.
 
 ## 1. 전체 연결 구조

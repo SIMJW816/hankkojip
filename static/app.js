@@ -69,7 +69,10 @@ function slotStatus(slot) {
 }
 
 function slotRemaining(slot) {
-  if (!usesArduino() || !slot.name || !Number.isInteger(slot.remaining_pct)) return '';
+  if (!usesArduino() || !slot.name) return '';
+  if (!Number.isInteger(slot.remaining_pct)) {
+    return Number.isInteger(slot.sensor_raw) ? `수위 원시값 ${slot.sensor_raw} · 보정 전` : '';
+  }
   const label = slot.check_at_center ? '마지막 잔량' : '잔량';
   return `${label} 약 ${slot.remaining_pct}%`;
 }

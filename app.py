@@ -37,7 +37,7 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
     token = settings.get('UART_CONTROL_TOKEN') or ''
     if uart_mode and not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', token):
         raise ValueError('UART_CONTROL_TOKEN에 영문·숫자·밑줄·하이픈 32~128자의 키를 설정하세요.')
-    port = settings.get('UART_PORT') or '/dev/serial0'
+    port = settings.get('UART_PORT') or '/dev/ttyACM0'
     baud = int(settings.get('UART_BAUD') or '115200') if uart_mode else None
     if uart_mode and baud <= 0:
         raise ValueError('UART_BAUD는 양의 정수여야 합니다.')
@@ -99,6 +99,8 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                            available=int(bool(row['available']) and (present is True or deferred or sensor is False)))
                 if inventory:
                     row['remaining_pct'] = info['remaining_pct'] if info else None
+                    raw = report.get('level_raw') if report else None
+                    row['sensor_raw'] = raw[int(row['id'][1]) - 1] if raw and row['id'] in ('L1', 'L2') else None
         return sorted(rows, key=lambda row: order.index(row['id']))
 
     def control_allowed():
@@ -273,6 +275,9 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                     else:
                         finish_error(job, 'OUTPUT', True)
                     save_job(db, job)
+                manual = report.get('manual')
+                if manual and manual['phase'] == 'running':
+                    return dict(command='STOP', job_id=manual['id'])
                 return None
             if active_on_board and (job is None or job['id'] != measured['id']):
                 return dict(command='STOP', job_id=measured['id'])
@@ -359,6 +364,7 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                 device.update(ready=bool(report and report['ready']
                                         and not any(j['status'] in OPEN_JOBS for j in jobs)),
                               max_total_g=report['max_total_g'] if report else None,
+                              level_raw=report.get('level_raw') if report else None,
                               error=error_message(report['error_code']) if report and report['error_code'] else None)
             return jsonify(slots=slots(db, live=True, inventory=True), recipes=recipes, jobs=jobs, device=device,
                            ai={'configured': bool(app.config['OPENAI_API_KEY'] and app.config['OPENAI_MODEL'])})
