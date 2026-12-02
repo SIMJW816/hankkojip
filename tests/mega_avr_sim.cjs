@@ -202,8 +202,8 @@ assert.equal(status.ready, false);
 assert.equal(status.safe, true);
 assert.equal(status.error_code, 'CONFIG');
 assert.equal(status.raw, null);
-assert.ok(Math.abs(status.level_raw[0] - 51) <= 2, `A0: ${status.level_raw}`);
-assert.ok(Math.abs(status.level_raw[1] - 256) <= 2, `A1: ${status.level_raw}`);
+assert.ok(Math.abs(status.level_raw[0] - 51) <= 2, `L1(A0): ${status.level_raw}`);
+assert.ok(Math.abs(status.level_raw[1] - 256) <= 2, `L2(A1): ${status.level_raw}`);
 allOff();
 
 const id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';

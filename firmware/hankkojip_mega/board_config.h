@@ -61,8 +61,8 @@ struct Liquid {
 // 독립 시험에서 확인한 방향 및 반스텝 주기입니다.
 constexpr Powder POWDERS[] = {{true, 2000}, {false, 2000}, {true, 2000}, {true, 2000}};
 constexpr Liquid LIQUIDS[] = {
-  {38, A0, true, true, LevelInput::Analog, 0, 0, 0},
-  {39, A1, true, true, LevelInput::Analog, 0, 0, 0}
+  {38, A0, true, true, LevelInput::Analog, 0, 0, 0},  // 정면 우측: L1
+  {39, A1, true, true, LevelInput::Analog, 0, 0, 0}   // 정면 좌측: L2
 };
 
 struct Slot {
