@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 class Api {
-  Api(String address, {this._controlKey = ''}) : base = Uri.parse(address) {
+  Api(String address) : base = Uri.parse(address) {
     if (!['http', 'https'].contains(base.scheme) ||
         base.host.isEmpty ||
         base.userInfo.isNotEmpty ||
@@ -14,7 +14,6 @@ class Api {
     }
   }
   final Uri base;
-  final String _controlKey;
 
   Future<Map<String, dynamic>> call(
     String path, {
@@ -25,13 +24,7 @@ class Api {
     try {
       return await (() async {
         final request = await client.openUrl(method, base.resolve('/api$path'));
-        if (_controlKey.isNotEmpty &&
-            (path == '/jobs' ||
-                (path.startsWith('/jobs/') && path.endsWith('/stop')) ||
-                path.startsWith('/slots/'))) {
-          request.followRedirects = false;
-          request.headers.set('X-UART-Control-Token', _controlKey);
-        }
+        if (method != 'GET') request.followRedirects = false;
         if (body != null) {
           request.headers.contentType = ContentType.json;
           request.write(jsonEncode(body));
@@ -61,6 +54,38 @@ class Api {
       client.close(force: true);
     }
   }
+}
+
+Map<String, dynamic>? parseAiRecipe(Object? value) {
+  if (value == null) return null;
+  final invalid = ApiException('AI 배합 형식이 올바르지 않습니다.');
+  if (value is! Map<String, dynamic>) throw invalid;
+  if (value
+      case {
+        'name': String(),
+        'mode': 'AI' || 'DEMO',
+        'servings': int(),
+        'items': final List items,
+      }
+      when items.isNotEmpty) {
+    final slots = <String>{};
+    for (final item in items) {
+      if (item
+          case {
+            'slot': final String slot,
+            'name': String(),
+            'kind': 'powder' || 'liquid',
+            'revision': int(),
+            'grams': final num grams,
+          }
+          when grams.isFinite && slots.add(slot)) {
+        continue;
+      }
+      throw invalid;
+    }
+    return value;
+  }
+  throw invalid;
 }
 
 class ApiException implements Exception {

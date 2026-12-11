@@ -8,10 +8,10 @@
 .ingredient-0{background-color:#e0d7bb}.ingredient-1{background-color:#918777}.ingredient-2{background-color:#d7be91}.ingredient-3{background-color:#bd734f}.ingredient-4{background-color:#825137}.ingredient-5{background-color:#c5aa63}
 
 /* 재료 이름·종류와 관계없이 슬롯별 뚜껑 색상을 유지합니다. */
-.slot-card[data-slot="P1"],.weight-row[data-slot="P1"],.summary-line[data-slot="P1"]{--lid-color:#b77735;--lid-border:#895017}
-.slot-card[data-slot="P2"],.weight-row[data-slot="P2"],.summary-line[data-slot="P2"]{--lid-color:#648d4e;--lid-border:#3d682b}
-.slot-card[data-slot="P3"],.weight-row[data-slot="P3"],.summary-line[data-slot="P3"]{--lid-color:#9570af;--lid-border:#70458b}
-.slot-card[data-slot="P4"],.weight-row[data-slot="P4"],.summary-line[data-slot="P4"]{--lid-color:#c56b5b;--lid-border:#993e32}
+[data-slot="P1"]{--lid-color:#db4945;--lid-border:#a52c27}
+[data-slot="P2"]{--lid-color:#f4c542;--lid-border:#805b00}
+[data-slot="P3"]{--lid-color:#ee84af;--lid-border:#aa3469}
+[data-slot="P4"]{--lid-color:#4270dc;--lid-border:#274ca6}
 .slot-card[data-slot="L1"],.weight-row[data-slot="L1"],.summary-line[data-slot="L1"]{--lid-color:#508abd;--lid-border:#285f91}
 .slot-card[data-slot="L2"],.weight-row[data-slot="L2"],.summary-line[data-slot="L2"]{--lid-color:#3d9589;--lid-border:#226b63}
 .slot-card .jar:before,.weight-row .jar:before,.summary-line .jar:before{background:var(--lid-color,#d4ceb9);border-color:var(--lid-border,#bdb8a5)}
@@ -22,7 +22,14 @@
 .weight-row .jar.liquid{width:23px;height:43px;margin:6px 4px 0}
 .weight-row .jar-fill{height:23px}
 .weight-row .jar.liquid .jar-fill{height:26px}
+.weight-ingredient{display:flex;align-items:center;flex:1;min-width:0;gap:12px}
 .weight-name{min-width:0;overflow-wrap:anywhere}
+.gram-input{width:auto;flex:0 0 auto}
+.gram-input input{width:70px;appearance:textfield}
+.gram-input input::-webkit-inner-spin-button,.gram-input input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.gram-steppers{display:grid;gap:2px}
+.gram-steppers button{display:grid;place-items:center;width:36px;height:26px;padding:0;border:1px solid var(--line);border-radius:5px;background:var(--paper);color:var(--green);font-size:10px}
+.gram-steppers button:hover:not(:disabled){background:var(--green-light)}
 
 .summary-line{align-items:center;gap:12px}
 .summary-ingredient{display:flex;align-items:center;gap:10px;min-width:0;overflow-wrap:anywhere}

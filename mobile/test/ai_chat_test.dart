@@ -51,7 +51,7 @@ class ConversationApi extends Api {
 }
 
 class DelayedApi extends Api {
-  DelayedApi() : super('http://localhost:5000');
+  DelayedApi([super.address = 'http://localhost:5000']);
   final result = Completer<Map<String, dynamic>>();
   int calls = 0;
 
@@ -192,6 +192,60 @@ void main() {
     expect(tester.widget<TextField>(find.byType(TextField)).enabled, isTrue);
   });
 
+  testWidgets('잘못된 AI 배합을 받으면 오류를 표시하고 입력을 보존', (tester) async {
+    final api = DelayedApi();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AiDemoChat(api: api, onReview: (_) {}),
+        ),
+      ),
+    );
+    await tester.enterText(find.byType(TextField), '양념 배합 만들어줘');
+    await tester.tap(find.byTooltip('메시지 보내기'));
+    await tester.pump();
+    api.result.complete({
+      'message': '배합을 확인해 주세요.',
+      'foods': [],
+      'recipe': {...recipe(4), 'items': '잘못된 값'},
+    });
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('AI 배합 형식'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      '양념 배합 만들어줘',
+    );
+    expect(find.text('배합 확인 · 저장 / 데모 계량'), findsNothing);
+  });
+
+  testWidgets('서버를 바꾼 뒤 이전 AI 응답과 대기 상태를 사용하지 않음', (tester) async {
+    final first = DelayedApi();
+    final reconnected = DelayedApi();
+    Future<void> showChat(Api api) => tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: AiDemoChat(api: api, onReview: (_) {}))),
+    );
+    final quickQuestion = find.widgetWithText(ActionChip, '오늘 뭐 먹지?');
+    await showChat(first);
+    await tester.tap(quickQuestion);
+    await tester.pump();
+
+    await showChat(DelayedApi('http://localhost:5001'));
+    await showChat(reconnected);
+    await tester.tap(quickQuestion);
+    await tester.pump();
+    expect(reconnected.calls, 1);
+
+    first.result.complete({'message': '이전 응답', 'foods': [], 'recipe': null});
+    await tester.pump();
+    expect(find.text('이전 응답'), findsNothing);
+    expect(find.text('AI가 답변을 준비하고 있어요…'), findsOneWidget);
+
+    reconnected.result.complete({'message': '새 응답', 'foods': [], 'recipe': null});
+    await tester.pumpAndSettle();
+    expect(find.text('새 응답'), findsOneWidget);
+  });
+
   testWidgets('작은 화면에서 여러 재료와 긴 이름을 확인', (tester) async {
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1;
@@ -216,6 +270,7 @@ void main() {
       'foods': [],
       'recipe': {
         'name': '볶음밥 양념',
+        'mode': 'AI',
         'servings': 2,
         'items': slots
             .map(
@@ -223,6 +278,7 @@ void main() {
                 'slot': slot,
                 'name': '길이가긴양념이름을가진등록재료',
                 'kind': slot.startsWith('L') ? 'liquid' : 'powder',
+                'revision': 1,
                 'grams': 2,
               },
             )
@@ -233,5 +289,28 @@ void main() {
     await tester.ensureVisible(find.text('배합 확인 · 저장 / 데모 계량'));
     expect(find.byType(IngredientJar), findsNWidgets(6));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('작은 화면에서 키보드가 열려도 AI 메시지 입력 가능', (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          appBar: AppBar(title: const Text('한꼬집 · AI 대화')),
+          body: AiDemoChat(onReview: (_) {}),
+        ),
+      ),
+    );
+    await tester.enterText(find.byType(TextField), '키보드 입력');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byType(TextField).hitTestable(), findsOneWidget);
+    expect(find.byTooltip('메시지 보내기').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('새 대화').hitTestable(), findsOneWidget);
   });
 }

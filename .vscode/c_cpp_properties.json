@@ -1,0 +1,67 @@
+{
+  "env": {
+    "linuxAvrCore": "${userHome}/.arduino15/packages/arduino/hardware/avr/1.8.8",
+    "linuxAvrCompiler": "${userHome}/.arduino15/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-g++",
+    "linuxArduinoJson": "${userHome}/Arduino/libraries/ArduinoJson/src",
+    "macAvrCore": "${userHome}/Library/Arduino15/packages/arduino/hardware/avr/1.8.8",
+    "macAvrCompiler": "${userHome}/Library/Arduino15/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-g++",
+    "macArduinoJson": "${userHome}/Documents/Arduino/libraries/ArduinoJson/src"
+  },
+  "configurations": [
+    {
+      "name": "Linux",
+      "compilerPath": "${linuxAvrCompiler}",
+      "compilerArgs": ["-mmcu=atmega2560", "-Os"],
+      "includePath": [
+        "${workspaceFolder}/firmware/hankkojip_mega",
+        "${linuxAvrCore}/cores/arduino",
+        "${linuxAvrCore}/variants/mega",
+        "${linuxAvrCore}/libraries/Wire/src",
+        "${linuxArduinoJson}"
+      ],
+      "defines": ["ARDUINO=10607", "ARDUINO_ARCH_AVR", "ARDUINO_AVR_MEGA2560", "F_CPU=16000000L"],
+      "cppStandard": "gnu++11"
+    },
+    {
+      "name": "Arduino Uno R3 (Linux)",
+      "compilerPath": "${linuxAvrCompiler}",
+      "compilerArgs": ["-mmcu=atmega328p", "-Os"],
+      "includePath": [
+        "${workspaceFolder}/firmware/hankkojip_uart",
+        "${linuxAvrCore}/cores/arduino",
+        "${linuxAvrCore}/variants/standard",
+        "${linuxArduinoJson}"
+      ],
+      "defines": ["ARDUINO=10607", "ARDUINO_ARCH_AVR", "ARDUINO_AVR_UNO", "F_CPU=16000000L"],
+      "cppStandard": "gnu++11"
+    },
+    {
+      "name": "Mac",
+      "compilerPath": "${macAvrCompiler}",
+      "compilerArgs": ["-mmcu=atmega2560", "-Os"],
+      "includePath": [
+        "${workspaceFolder}/firmware/hankkojip_mega",
+        "${macAvrCore}/cores/arduino",
+        "${macAvrCore}/variants/mega",
+        "${macAvrCore}/libraries/Wire/src",
+        "${macArduinoJson}"
+      ],
+      "defines": ["ARDUINO=10607", "ARDUINO_ARCH_AVR", "ARDUINO_AVR_MEGA2560", "F_CPU=16000000L"],
+      "cppStandard": "gnu++11"
+    },
+    {
+      "name": "Arduino Uno R3 (macOS)",
+      "compilerPath": "${macAvrCompiler}",
+      "compilerArgs": ["-mmcu=atmega328p", "-Os"],
+      "includePath": [
+        "${workspaceFolder}/firmware/hankkojip_uart",
+        "${macAvrCore}/cores/arduino",
+        "${macAvrCore}/variants/standard",
+        "${macArduinoJson}"
+      ],
+      "defines": ["ARDUINO=10607", "ARDUINO_ARCH_AVR", "ARDUINO_AVR_UNO", "F_CPU=16000000L"],
+      "cppStandard": "gnu++11"
+    }
+  ],
+  "version": 4
+}

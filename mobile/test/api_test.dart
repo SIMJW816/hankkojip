@@ -40,26 +40,22 @@ void main() {
     );
   });
 
-  test('실계량 제어 키는 제조 요청에만 전달', () async {
+  test('실계량 요청과 중단 및 재료 수정은 제어 키 없이 전송', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
-    final key = List.filled(32, 'a').join(); // 테스트용 값
-    final keys = <String, String?>{};
+    final paths = <String>[];
     server.listen((request) async {
-      keys[request.uri.path] = request.headers.value('X-UART-Control-Token');
+      expect(request.headers.value('X-UART-Control-Token'), isNull);
+      paths.add(request.uri.path);
       await request.drain<void>();
       request.response.headers.contentType = ContentType.json;
       request.response.write('{}');
       await request.response.close();
     });
-    final api = Api('http://127.0.0.1:${server.port}', controlKey: key);
-    await api.call('/state');
+    final api = Api('http://127.0.0.1:${server.port}');
     await api.call('/jobs', method: 'POST', body: {'device_mode': 'uart'});
     await api.call('/jobs/test-job/stop', method: 'POST', body: {});
-    expect(keys, {
-      '/api/state': null,
-      '/api/jobs': key,
-      '/api/jobs/test-job/stop': key,
-    });
+    await api.call('/slots/P1', method: 'PUT', body: {'available': true});
+    expect(paths, ['/api/jobs', '/api/jobs/test-job/stop', '/api/slots/P1']);
   });
 }

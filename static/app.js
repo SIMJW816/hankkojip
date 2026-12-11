@@ -19,6 +19,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;',
 const fmt = value => Number(value).toLocaleString('ko-KR', {maximumFractionDigits:2});
 const labels = {dashboard:'대시보드',ingredients:'재료 관리',ai:'AI 레시피',custom:'CUSTOM 계량',recipes:'내 레시피',history:'제조 이력',progress:'제조 상태'};
 const navIcons = {dashboard:'grid',ingredients:'jar',ai:'spark',custom:'sliders',recipes:'book',history:'clock'};
+const MIN_DISPENSE_G = 0.2;
 const statusLabels = {
   starting:'시작 확인 중', running:'계량 중', stopping:'중단 요청 중',
   unconfirmed:'정지 확인 불가', completed:'완료', stopped:'중단', error:'오류'
@@ -29,6 +30,7 @@ let state = {slots:[], recipes:[], jobs:[]};
 let page = location.hash.slice(1) || 'dashboard';
 let draft = null;
 let draftId = null;
+let formSlots = [];
 let activeJobId = null;
 let search = '';
 let favoritesOnly = false;
@@ -45,12 +47,16 @@ let requestKey = null;
 let submitting = false;
 let approvalRecipe = null;
 let approvalMode = 'demo';
-let controlKey = '';
 
 const usesArduino = () => state.device?.mode === 'uart';
 const activeJob = job => ['starting', 'running', 'stopping', 'unconfirmed'].includes(job.status);
+const normalizedItems = items => items.filter(item => item.grams !== 0).map(item =>
+  Number.isFinite(item.grams) && item.grams > 0 && item.grams < MIN_DISPENSE_G ? {...item, grams:MIN_DISPENSE_G} : item);
+const dispensingOrder = items => [...items].sort((a,b) =>
+  (Number(a.kind !== 'powder') - Number(b.kind !== 'powder')) || (a.grams - b.grams));
 const jobMode = job => job.demo === false ? '실계량' : '모의 계량';
 const scaleAction = () => usesArduino() ? '실제 계량하기' : '데모 계량하기';
+const newRequestKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), b => b.toString(16).padStart(2, '0')).join('');
 
 function deviceStatus() {
   if (!usesArduino()) return '데모 모드 · 장치 미연결';
@@ -62,9 +68,13 @@ function deviceStatus() {
 function slotStatus(slot) {
   if (!slot.name) return '비어 있음';
   if (slot.operator_available === 0) return '사용 중지';
-  if (usesArduino() && slot.has_level_sensor === false) return '잔량 미측정';
-  if (usesArduino() && slot.check_at_center) return '중앙에서 확인';
-  if (usesArduino() && slot.material_present == null) return '센서 확인 불가';
+  if (usesArduino()) {
+    if (slot.check_at_center) return '중앙에서 확인';
+    const manualCheck = slot.has_level_sensor === false ||
+      (slot.kind === 'powder' && slot.has_level_sensor == null);
+    if (manualCheck) return '잔량 육안 확인';
+    if (slot.has_level_sensor === true && slot.material_present == null) return '잔량 확인 필요';
+  }
   return slot.available ? '사용 가능' : '보충 필요';
 }
 
@@ -80,20 +90,20 @@ function slotRemaining(slot) {
 async function api(path, method='GET', body) {
   let response;
   const headers = body ? {'Content-Type':'application/json'} : {};
-  if (usesArduino() && controlKey && (/^\/jobs(?:\/[^/]+\/stop)?$/.test(path) || path.startsWith('/slots/'))) {
-    headers['X-UART-Control-Token'] = controlKey;
-  }
   try { response = await fetch(`/api${path}`, {method, headers, redirect:'error', body:body ? JSON.stringify(body) : undefined}); }
   catch { throw new Error('서버에 연결할 수 없습니다. 서버 실행 상태를 확인해 주세요.'); }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `요청을 처리하지 못했습니다. (${response.status})`);
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error || `요청을 처리하지 못했습니다. (${response.status})`);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('서버 응답 형식이 올바르지 않습니다.');
   return data;
 }
 async function refresh() {
-  state = await api('/state');
-  document.querySelector('#device-status').textContent = deviceStatus();
+  const next = await api('/state');
+  if (!['slots', 'recipes', 'jobs'].every(key => Array.isArray(next[key]))) throw new Error('주방 상태를 확인할 수 없는 서버 응답입니다.');
+  state = next;
+  const status = deviceStatus();
+  document.querySelectorAll('#device-status, [data-device-status]').forEach(el => { el.textContent = status; });
   document.querySelector('#device-mode').textContent = usesArduino() ? '실계량 모드' : '데모 모드';
-  document.querySelector('#device-controls').hidden = !usesArduino();
 }
 function toast(message) {
   const el = document.querySelector('#toast');
@@ -104,7 +114,7 @@ function date(timestamp) { return new Date(timestamp * 1000).toLocaleString('ko-
 function heading(title, sub, eyebrow='MY KITCHEN') {
   return `<div class="page-head"><div><p class="eyebrow">${eyebrow}</p><h1>${title}</h1><p class="subtitle">${sub}</p></div><div class="date-label">${icon('calendar')}${new Date().toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric',weekday:'long'})}</div></div>`;
 }
-const banner = (message=deviceStatus()) => `<div class="demo-banner">${icon('info')}<span>${esc(message)}</span></div>`;
+const banner = message => `<div class="demo-banner">${icon('info')}<span${message === undefined ? ' data-device-status' : ''}>${esc(message ?? deviceStatus())}</span></div>`;
 function navigate(target) { if (page === target) render(); else location.hash = target; }
 function navigation() {
   document.querySelector('#navigation').innerHTML = Object.keys(navIcons).map(key => `<a href="#${key}" class="${page === key ? 'active' : ''}" ${page === key ? 'aria-current="page"' : ''}>${icon(navIcons[key])}<span>${labels[key]}</span>${key === 'recipes' ? `<span class="nav-number">${state.recipes.length}</span>` : ''}</a>`).join('');
@@ -119,7 +129,13 @@ function machine() {
   <path d="m187 185 95-28v40l-95 29Z" fill="#8a967c"/><path d="m197 189 75-23v23l-75 23Z" fill="#6f7f61"/>
   <ellipse cx="235" cy="196" rx="24" ry="8" fill="#b0b59f"/><path d="M212 179h46l-5 19q-18 12-36 0Z" fill="#f4efe0"/><ellipse cx="235" cy="179" rx="23" ry="7" fill="#e0d7c0"/><ellipse cx="235" cy="179" rx="18" ry="4" fill="#b48a59"/>
   <path d="M231 137v27" stroke="#dce0d1" stroke-width="5"/><path d="m229 162 6 6 6-6" stroke="#7e8e6e" stroke-width="2" fill="none"/>
-  ${[[88,74,'#ede3c9','P1'],[138,61,'#88806b','P2'],[187,72,'#c9b58f','P3'],[235,88,'#b96c42','P4']].map(([x,y,c,l])=>`<g transform="translate(${x} ${y})"><path d="m-18 0 35-10 17 7-35 10Z" fill="#ddd8c4"/><path d="m-18 0 17 7v56l-17-7Z" fill="#ddd8c4" opacity=".9"/><path d="m-1 7 35-10v56l-35 10Z" fill="url(#glass)" stroke="#c9cbb9"/><path d="m2 32 29-8v26l-29 8Z" fill="${c}" opacity=".9"/><path d="m-20-4 36-10 20 8v7L0 11l-20-8Z" fill="#718267"/><path d="m-20-4 20 8L36-6" fill="none" stroke="#a1ad8e"/><text x="11" y="22" font-size="7" fill="#637257" transform="rotate(-15 11 22)">${l}</text></g>`).join('')}
+  ${[[88,74,'#ede3c9','P1'],[138,61,'#88806b','P2'],[187,72,'#c9b58f','P3'],[235,88,'#b96c42','P4']].map(([x,y,c,slot])=>`
+    <g data-slot="${slot}" transform="translate(${x} ${y})">
+      <path d="m-18 0 35-10 17 7-35 10Z" fill="#ddd8c4"/><path d="m-18 0 17 7v56l-17-7Z" fill="#ddd8c4" opacity=".9"/>
+      <path d="m-1 7 35-10v56l-35 10Z" fill="url(#glass)" stroke="#c9cbb9"/><path d="m2 32 29-8v26l-29 8Z" fill="${c}" opacity=".9"/>
+      <path d="m-20-4 36-10 20 8v7L0 11l-20-8Z" fill="var(--lid-color)"/><path d="m-20-4 20 8L36-6" fill="none" stroke="var(--lid-border)"/>
+      <text x="11" y="22" font-size="7" fill="#637257" transform="rotate(-15 11 22)">${slot}</text>
+    </g>`).join('')}
   <g transform="translate(62 107)"><path d="m0 7 17-5 12 5v49l-17 5L0 55Z" fill="#d3c8a8"/><path d="m3 32 12 4 11-3v20l-14 4-9-4Z" fill="#83572f"/><path d="m7 0 11-3 6 4v10l-11 3-6-4Z" fill="#596c50"/><path d="m12 13 10-3v16l-10 3Z" fill="#f4eee0" opacity=".5"/></g>
   <path d="m300 106-17-6-12 5v49l17 5 12-6Z" fill="#d3c8a8"/><path d="m297 130-12 4-11-3v20l14 4 9-4Z" fill="#c7a65d"/><path d="m293 99-11-3-6 4v10l11 3 6-4Z" fill="#596c50"/>
   <path d="m73 208 3 7 13 4v-6m176 3-2 6 13-4 2-7" fill="#68765d"/>
@@ -156,12 +172,12 @@ function dashboard() {
   return `${heading('오늘도, 맛있는 한 끼를 준비해요.','취향에 맞는 배합부터 정확한 한 꼬집까지. 나의 주방을 한눈에 확인하세요.','A LITTLE PINCH, A BETTER MEAL')}
   <section class="hero"><div class="hero-content"><span class="hero-tag">${icon('spark')} SMART SEASONING STUDIO</span><h2>맛있는 비율을 찾고,<br><em>계량은 한꼬집에게.</em></h2><p>어떤 요리를 만들고 싶으세요?<br>가지고 있는 양념으로 나만의 배합을 시작해 보세요.</p><button class="btn primary" data-action="navigate" data-target="ai">${icon('spark')}AI와 배합 만들기${icon('arrow')}</button></div><div class="hero-art">${machine()}<span class="art-caption">YOUR LITTLE KITCHEN COMPANION</span></div></section>
   <section class="stats" aria-label="주방 요약"><div class="stat"><div><div class="stat-label">등록된 재료</div><div class="stat-value">${state.slots.filter(s=>s.name).length}<small>/ 6 슬롯</small></div></div><div class="stat-icon">${icon('jar')}</div></div><div class="stat"><div><div class="stat-label">저장한 레시피</div><div class="stat-value">${state.recipes.length}<small>개</small></div></div><div class="stat-icon">${icon('book')}</div></div><div class="stat"><div><div class="stat-label">완료한 계량</div><div class="stat-value">${completed.length}<small>회</small></div></div><div class="stat-icon">${icon('check')}</div></div></section>
-  ${active ? `<div class="demo-banner">${icon('device')}<span>${jobMode(active)} · ${statusLabels[active.status]}</span><button class="text-link" data-action="navigate" data-target="progress">진행 상태 보기 →</button></div>` : ''}
-  <section><div class="section-title"><h2>나의 재료 <span class="meta">분말 4 · 액체 2</span></h2><a class="text-link" href="#ingredients">재료 관리${icon('arrow')}</a></div>${slotsHTML()}<p class="section-note">${icon('info')}${usesArduino() ? '재료 센서는 유무를 감지합니다.' : '재료 상태는 데모 설정값입니다.'}</p></section>
+  ${active ? `<div class="demo-banner">${icon('device')}<span>${jobMode(active)} · ${statusLabels[active.status]}</span><button class="text-link" data-action="view-job" data-id="${esc(active.id)}">진행 상태 보기 →</button></div>` : ''}
+  <section><div class="section-title"><h2>나의 재료 <span class="meta">분말 4 · 액체 2</span></h2><a class="text-link" href="#ingredients">재료 관리${icon('arrow')}</a></div>${slotsHTML()}<p class="section-note">${icon('info')}${usesArduino() ? '분말 잔량을 직접 확인하고 슬롯 사용 여부를 설정하세요.' : '재료 상태는 데모 설정값입니다.'}</p></section>
   <div class="bottom-grid"><section class="card"><div class="section-title"><h2>어떤 배합을 만들어 볼까요?</h2></div><div class="mode-options"><button class="mode-card" data-action="navigate" data-target="ai">${icon('spark')}<span class="arrow">↗</span><h3>AI 레시피</h3><p>음식과 취향을 이야기하고<br>어울리는 배합을 찾아보세요.</p></button><button class="mode-card" data-action="new-custom">${icon('sliders')}<span class="arrow">↗</span><h3>CUSTOM 계량</h3><p>나만의 비율이 있다면<br>원하는 중량을 직접 설정하세요.</p></button></div></section><section class="card"><div class="section-title"><h2>최근 제조 이력</h2><a class="text-link" href="#history">전체 보기${icon('arrow')}</a></div>${state.jobs.length ? state.jobs.slice(0,3).map(j=>`<div class="history-mini"><div><strong>${esc(j.name)}</strong><small>${date(j.started)} · ${jobMode(j)}</small></div><span class="status-tag ${j.status}">${statusLabels[j.status]}</span></div>`).join('') : empty('아직 제조한 배합이 없어요.','첫 번째 배합을 만들고 나만의 맛을 기록해 보세요.')}</section></div>`;
 }
 function ingredients() {
-  return `${heading('나의 재료를 관리해요.','양념통에 담긴 재료를 등록하면 배합과 계량에 반영할 수 있어요.','INGREDIENT STATION')}${banner(usesArduino() ? deviceStatus() : '데모에서 슬롯의 재료와 유무 상태를 직접 설정할 수 있어요.')}${slotsHTML(true)}<div class="connection-panel">${icon('device')}<div><h3>양념을 바꿨다면, 슬롯 정보도 바꿔 주세요.</h3><p>기존에 저장한 레시피는 현재 재료와 다시 확인한 뒤 제조할 수 있어요. 제조 중에는 슬롯 변경이 제한됩니다.</p></div></div>`;
+  return `${heading('나의 재료를 관리해요.','양념통에 담긴 재료를 등록하면 배합과 계량에 반영할 수 있어요.','INGREDIENT STATION')}${banner(usesArduino() ? undefined : '데모에서 슬롯의 재료와 유무 상태를 직접 설정할 수 있어요.')}${slotsHTML(true)}<div class="connection-panel">${icon('device')}<div><h3>양념을 바꿨다면, 슬롯 정보도 바꿔 주세요.</h3><p>기존에 저장한 레시피는 현재 재료와 다시 확인한 뒤 제조할 수 있어요. 제조 중에는 슬롯 변경이 제한됩니다.</p></div></div>`;
 }
 function freshDraft() {
   draftId = null;
@@ -169,15 +185,30 @@ function freshDraft() {
 }
 function custom() {
   if (!draft) freshDraft();
+  formSlots = state.slots;
   return `${heading('나만의 비율, 그대로 계량해요.','재료별 중량을 직접 정하고 마음에 드는 배합을 저장해 보세요.','CUSTOM BLEND')}${banner()}
-  <div class="builder-layout"><section class="card"><h2>${draftId ? '저장한 배합 수정' : '배합 설정'}</h2><p class="builder-intro">사용할 재료의 목표 중량을 입력하세요. 사용하지 않을 재료는 0g으로 두세요.</p><form id="custom-form"><div class="form-row"><label class="field">레시피 이름<input id="recipe-name" name="name" maxlength="80" required value="${esc(draft.name)}"></label><label class="field">기준 인분<input id="recipe-servings" name="servings" type="number" min="1" max="20" step="1" required value="${draft.servings}"></label></div><div class="weights">${state.slots.map(s => {
+  <div class="builder-layout"><section class="card"><h2>${draftId ? '저장한 배합 수정' : '배합 설정'}</h2><p class="builder-intro">사용할 재료의 목표 중량을 입력하세요. 사용하지 않을 재료는 0g으로 두세요.</p><form id="custom-form"><div class="form-row"><label class="field">레시피 이름<input id="recipe-name" name="name" maxlength="80" required value="${esc(draft.name)}"></label><label class="field">기준 인분<input id="recipe-servings" name="servings" type="number" min="1" max="20" step="1" required value="${draft.servings}"></label></div><div class="weights">${formSlots.map(s => {
     const item = draft.items.find(i=>i.slot === s.id);
     const stale = item && (item.name !== s.name || item.revision !== s.revision || item.kind !== s.kind);
-    return `<label class="weight-row" data-slot="${esc(s.id)}">${jarHTML(s)}<span class="weight-slot">${s.id}</span><span class="weight-name"><strong>${esc(s.name || '미등록')}</strong><small>${stale ? `이전 재료: ${esc(item.name)} · 변경된 중량 확인 필요` : s.kind === 'liquid' ? '액체' : '분말'}${s.available ? '' : ' · ' + slotStatus(s)}</small></span><span class="gram-input"><input name="${s.id}" type="number" min="0" max="100" step="0.1" aria-label="${esc(s.name || s.id)} 목표 중량" value="${item?.grams || 0}" ${!s.name ? 'disabled' : ''}><span>g</span></span></label>`;
-  }).join('')}</div><p class="hint">배합 입력 범위: 재료별 0.1~100g · 총 300g 이하.${usesArduino() ? ' 제조 시 장치의 허용 범위를 추가로 확인합니다.' : ''}<br>인분을 바꿔도 입력한 중량은 자동으로 변하지 않습니다.</p><div class="form-foot"><button class="btn primary" type="submit">배합 확인하기${icon('arrow')}</button></div></form></section><aside class="card summary" id="blend-summary">${summary(draft)}</aside></div>`;
+    const id = esc(s.id);
+    const ingredient = esc(s.name || s.id);
+    const disabled = !s.name && !item ? 'disabled' : '';
+    return `<div class="weight-row" data-slot="${id}">
+      <label class="weight-ingredient" for="weight-${id}">${jarHTML(s)}<span class="weight-slot">${id}</span>
+        <span class="weight-name"><strong>${esc(s.name || '미등록')}</strong><small>${stale ? `이전 재료: ${esc(item.name)} · 변경된 중량 확인 필요` : s.kind === 'liquid' ? '액체' : '분말'}${s.available ? '' : ' · ' + slotStatus(s)}</small></span>
+      </label>
+      <div class="gram-input">
+        <input id="weight-${id}" name="${id}" type="number" min="0" max="100" step="0.01" inputmode="decimal" aria-label="${ingredient} 목표 중량" value="${item?.grams > 0 && item.grams < MIN_DISPENSE_G ? MIN_DISPENSE_G : item?.grams || 0}" ${disabled}><span>g</span>
+        <div class="gram-steppers">
+          <button type="button" data-action="adjust-weight" data-step="1" aria-label="${ingredient} 1g 늘리기" ${disabled}>▲</button>
+          <button type="button" data-action="adjust-weight" data-step="-1" aria-label="${ingredient} 1g 줄이기" ${disabled}>▼</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('')}</div><p class="hint">재료별 0.2~100g · 총 300g 이하. 0g은 미사용이며 0g 초과 0.2g 미만은 0.2g으로 조정됩니다.${usesArduino() ? ' 제조 시 장치의 허용 범위를 추가로 확인합니다.' : ''}<br>인분을 바꿔도 입력한 중량은 자동으로 변하지 않습니다.</p><div class="form-foot"><button class="btn primary" type="submit">배합 확인하기${icon('arrow')}</button></div></form></section><aside class="card summary" id="blend-summary">${summary(draft)}</aside></div>`;
 }
 function summary(recipe, notice='', recipeId=draftId) {
-  const items = recipe?.items || [];
+  const items = dispensingOrder(normalizedItems(recipe?.items || []));
   return `<div class="summary-head">${icon('jar')}<h2>배합 미리보기</h2></div>${notice ? `<p class="ai-notice" role="status">${esc(notice)}</p>` : ''}${items.length ? `<h3>${esc(recipe.name)}</h3><p class="hint">${recipe.servings}인분 · ${recipe.mode === 'AI' ? 'AI 배합' : recipe.mode === 'DEMO' ? '고정 배합 데모' : 'CUSTOM'}</p>${items.map(i=>`<div class="summary-line" data-slot="${esc(i.slot)}"><span class="summary-ingredient">${jarHTML({id:i.slot,kind:i.kind})}<span>${esc(i.name)} <small>${esc(i.slot)}</small></span></span><strong>${fmt(i.grams)} g</strong></div>`).join('')}<div class="summary-total"><span>총 목표 중량</span><strong>${fmt(items.reduce((a,i)=>a+i.grams,0))} <small>g</small></strong></div><div class="summary-actions"><button class="btn primary" data-action="confirm">${scaleAction()}${icon('arrow')}</button><button class="btn secondary" data-action="save-recipe">${icon('book')}${recipeId ? '레시피 변경 저장' : '내 레시피에 저장'}</button></div><p class="hint">${usesArduino() ? '컵을 놓고 장치 주변을 확인한 뒤 계량을 승인하세요.' : '최종 승인 후 모의 계량을 시작합니다.'}</p>` : !notice ? `<div class="summary-empty">${icon('sliders')}<p>재료를 선택하면<br>배합을 여기에서 확인할 수 있어요.</p></div>` : ''}`;
 }
 function aiSummary() {
@@ -232,7 +263,7 @@ async function sendAiMessage(value) {
   }
 }
 function ai() {
-  return `${heading('오늘은 어떤 요리를 만들까요?','음식 추천부터 양념 배합까지 대화로 함께 정해요.','AI KITCHEN ASSISTANT')}${banner(state.ai?.configured ? deviceStatus() : 'AI 설정 필요 · 서버에 API 키와 모델을 설정해 주세요.')}
+  return `${heading('오늘은 어떤 요리를 만들까요?','음식 추천부터 양념 배합까지 대화로 함께 정해요.','AI KITCHEN ASSISTANT')}${banner(state.ai?.configured ? undefined : 'AI 설정 필요 · 서버에 API 키와 모델을 설정해 주세요.')}
   <div class="builder-layout"><section class="card ai-chat"><div class="chat-heading"><div><h2>한꼬집 AI 도우미</h2><p class="hint">대화는 새로고침하거나 브라우저를 닫으면 초기화됩니다.</p></div><button class="btn secondary" data-action="ai-reset" ${aiPending ? 'disabled' : ''}>새 대화</button></div><div id="ai-messages" class="chat-messages" aria-live="polite">${aiMessagesHTML()}</div><div class="chat-quick"><button class="chat-choice" data-action="ai-choice" data-message="오늘 뭐 먹을까?">오늘 뭐 먹지?</button><button class="chat-choice" data-action="ai-choice" data-message="양념 배합을 만들고 싶어.">양념 배합 만들기</button></div><form id="ai-chat-form" class="chat-form"><label class="sr-only" for="ai-message">메시지</label><input id="ai-message" name="message" maxlength="500" required placeholder="음식이나 양념에 대해 물어보세요" value="${esc(aiInput)}"><button class="btn primary" type="submit">보내기</button><span class="sr-only" id="ai-request-status" role="status"></span></form></section><aside class="card summary" id="blend-summary" aria-busy="${aiPending}">${aiSummary()}</aside></div>`;
 }
 function recipeCards() {
@@ -245,7 +276,7 @@ function recipes() {
 function history() {
   const cards = state.jobs.map(j=>`<details class="card history-card" data-job-id="${esc(j.id)}">
     <summary><div><h3>${esc(j.name)}</h3><p class="date">${date(j.started)} · ${j.servings}인분 · ${j.items.length}가지 재료</p></div><span class="status-tag ${esc(j.status)}">${statusLabels[j.status]} · ${jobMode(j)}</span></summary>
-    ${resultsTable(j)}
+    ${jobResults(j)}
     ${j.error ? `<p class="hint">${esc(jobNote(j))}</p>` : ''}
     ${activeJob(j)
       ? `<div class="progress-actions"><button class="btn primary" data-action="view-job" data-id="${esc(j.id)}">진행 상태 보기 →</button></div>`
@@ -254,19 +285,26 @@ function history() {
   return `${heading('우리 주방의 맛있는 기록.','배합별 목표 중량과 계량 결과를 확인해 보세요.','BLENDING JOURNAL')}
     ${cards ? `<div class="history-list">${cards}</div>` : empty('아직 제조 기록이 없어요.','배합을 확인하고 계량을 시작해 보세요.','custom','첫 계량 시작하기',true)}`;
 }
-function resultsTable(job) {
+function jobResults(job) {
+  let total = '';
+  if (job.status === 'completed' || job.error_code === 'ITEMS_FAILED') {
+    const measured = job.items.length > 0 && job.items.every(i => Number.isFinite(i.actual));
+    const weight = measured ? `${fmt(job.items.reduce((sum, i) => sum + i.actual, 0))} <small>g</small>` : '미측정';
+    total = `<div class="summary-total"><span>양념장 총 무게</span><strong>${weight}</strong></div>`;
+  }
   const rows = job.items.map(i => {
-    const measured = Number.isFinite(i.actual);
-    return `<tr><td>${esc(i.name)} <small>${esc(i.slot)}</small></td><td>${fmt(i.grams)}g</td>
+    const measured = Number.isFinite(i.actual) && (!activeJob(job) || i.done);
+    const excess = measured && i.done && !i.error && i.actual > i.grams ? '<br><small>목표보다 많이 배출되었습니다.</small>' : '';
+    return `<tr><td>${esc(i.name)} <small>${esc(i.slot)}</small>${i.error ? `<br><small>확인 필요: ${esc(i.error)}</small>` : ''}${excess}</td><td>${fmt(i.grams)}g</td>
       <td>${measured ? fmt(i.actual) + 'g' : '미측정'}</td><td>${measured ? fmt(i.actual - i.grams) + 'g' : '—'}</td></tr>`;
   }).join('');
-  return `<table><thead><tr><th scope="col">재료 / 슬롯</th><th scope="col">목표</th><th scope="col">${job.demo === false ? '실측값' : '모의 계량값'}</th><th scope="col">차이</th></tr></thead><tbody>${rows}</tbody></table>`;
+  return `${total}<table><thead><tr><th scope="col">재료 / 슬롯</th><th scope="col">목표</th><th scope="col">${job.demo === false ? '실측값' : '모의 계량값'}</th><th scope="col">차이</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 function jobNote(job) {
   if (job.stop_confirmed === false) return `${job.error || ''} Arduino의 정지 결과를 확인할 수 없습니다.`.trim();
   if (job.error) return job.error;
   if (job.phase === 'taring') return '빈 컵을 기준으로 영점을 맞추는 중입니다.';
-  if (job.phase === 'settling') return '배출을 멈추고 무게가 안정되기를 기다리는 중입니다.';
+  if (job.phase === 'settling') return '배출을 멈추고 3초 이상 무게가 안정되기를 기다리는 중입니다.';
   if (job.status === 'running') {
     const current = job.items.find(i => job.current_slot ? i.slot === job.current_slot : !i.done);
     const powderPhases = {
@@ -277,29 +315,45 @@ function jobNote(job) {
       disengaging: '배출을 멈추고 결합부를 물리는 중입니다.',
     };
     if (powderPhases[job.phase]) return current ? `${current.name} · ${powderPhases[job.phase]}` : powderPhases[job.phase];
-    const live = Number.isFinite(job.live_g) ? ` · 현재 측정 ${fmt(job.live_g)}g` : '';
-    return current ? `${current.name} · 목표 ${fmt(current.grams)}g${live}` : '계량 중입니다.';
+    return current ? `${current.name} · 목표 ${fmt(current.grams)}g` : '계량 중입니다.';
   }
   if (job.status === 'completed') return '계량 결과를 제조 이력에 저장했습니다.';
   if (job.status === 'stopped') return '계량을 중단했습니다.';
   return statusLabels[job.status];
 }
+function cumulativeWeight(job) {
+  if (job.demo === false && Number.isFinite(job.cumulative_g)) return job.cumulative_g;
+  return job.items.reduce((sum, item) => {
+    if (job.demo !== false || item.done) return sum + (Number.isFinite(item.actual) ? item.actual : 0);
+    if (item.slot === job.current_slot && Number.isFinite(job.live_g)) return sum + job.live_g;
+    return sum;
+  }, 0);
+}
 function progress() {
   const job = state.jobs.find(j=>j.id === activeJobId) || state.jobs.find(activeJob) || state.jobs[0];
   if (!job) return `${heading('계량 상태','진행 중인 배합과 결과를 확인하세요.','BLENDING STATION')}${empty('진행 중인 계량이 없어요.','직접 배합을 설정하고 계량을 시작해 보세요.','custom','배합 만들기',true)}`;
   activeJobId = job.id;
+  const cumulative = activeJob(job)
+    ? '<div class="summary-total"><span>재료 누적 무게</span><strong><span id="live-weight"></span> <small>g</small></strong></div>'
+    : '';
   return `${heading('계량 진행 상태','재료와 목표 중량을 확인해 보세요.','BLENDING STATION')}${banner()}
     <section class="card progress-card"><div class="status-circle">${icon(job.status === 'completed' ? 'check' : 'jar')}</div>
     <span class="status-tag ${esc(job.status)}">${statusLabels[job.status]} · ${jobMode(job)}</span>
     <h2 class="progress-title">${esc(job.name)}</h2><p class="subtitle">${esc(jobNote(job))}</p>
     <div class="progress-track"><span class="progress-value"></span></div>
-    <div class="progress-overview"><span>${job.items.filter(i=>i.done).length} / ${job.items.length} 재료</span><strong>${job.progress}%</strong></div>
-    ${resultsTable(job)}<div class="progress-actions">${activeJob(job)
+    <div class="progress-overview"><span>${job.items.filter(i=>i.done).length} / ${job.items.length} 재료</span><strong id="progress-percent">${job.progress}%</strong></div>
+    ${cumulative}${jobResults(job)}<div class="progress-actions">${activeJob(job)
       ? `<button class="btn danger" data-action="stop-job" data-id="${esc(job.id)}" ${job.status === 'stopping' ? 'disabled' : ''}>계량 중단하기</button>`
       : '<a class="btn secondary" href="#history">제조 이력 확인</a><button class="btn primary" data-action="new-custom">새 배합 만들기</button>'}</div></section>`;
 }
+function updateProgressReadout(job) {
+  const weight = document.querySelector('#live-weight');
+  if (weight) weight.textContent = fmt(cumulativeWeight(job));
+  document.querySelector('#progress-percent').textContent = `${job.progress}%`;
+  document.querySelector('.progress-value')?.style.setProperty('width', `${job.progress}%`);
+}
 function render() {
-  if (!labels[page]) page = 'dashboard';
+  if (!Object.hasOwn(labels, page)) page = 'dashboard';
   // 자동 갱신 시에도 사용자가 펼쳐 둔 제조 결과를 유지합니다.
   const openJobs = new Set(Array.from(main.querySelectorAll('.history-card[open]'), card => card.dataset.jobId));
   navigation();
@@ -312,49 +366,64 @@ function render() {
   }
   if (page === 'progress') {
     const job = state.jobs.find(j=>j.id === activeJobId);
-    if (job) document.querySelector('.progress-value')?.style.setProperty('width', `${job.progress}%`);
+    if (job) updateProgressReadout(job);
   }
 }
 function showModal(title, content, actions) {
   document.querySelector('#modal-content').innerHTML = `<div class="modal-top"><h2>${title}</h2><button class="modal-close" data-action="close-modal" aria-label="닫기">×</button></div>${content}<p class="error-text" id="modal-error" role="alert"></p>${actions || ''}`;
   modal.showModal();
 }
-function draftFromForm() {
+function normalizeWeightInput(input) {
+  const grams = input.valueAsNumber;
+  if (grams > 0 && grams < MIN_DISPENSE_G) input.value = String(MIN_DISPENSE_G);
+}
+function draftFromForm(normalizeInputs=false) {
   const form = document.querySelector('#custom-form');
   if (!form) return draft;
+  if (normalizeInputs) form.querySelectorAll('.gram-input input').forEach(normalizeWeightInput);
   if (!form.reportValidity()) throw new Error('입력한 이름, 인분과 중량을 확인해 주세요.');
   const data = new FormData(form);
-  const items = state.slots.filter(s=>s.name && Number(data.get(s.id)) > 0).map(s=>({slot:s.id,name:s.name,kind:s.kind,revision:s.revision,grams:Number(data.get(s.id))}));
+  const items = [];
+  for (const slot of formSlots) {
+    let grams = Number(data.get(slot.id));
+    if (grams <= 0) continue;
+    grams = Math.max(MIN_DISPENSE_G, grams);
+    const previous = draft.items.find(item => item.slot === slot.id);
+    items.push(previous ? {...previous, grams} : {
+      slot:slot.id, name:slot.name, kind:slot.kind, revision:slot.revision, grams,
+    });
+  }
   draft = {...draft,name:data.get('name').trim(),servings:Number(data.get('servings')),items};
   return draft;
 }
 function verifyRecipe(recipe) {
   if (!recipe?.items.length) throw new Error('한 가지 이상의 재료 중량을 입력해 주세요.');
   if (!recipe.name || !Number.isInteger(recipe.servings) || recipe.servings<1 || recipe.servings>20) throw new Error('레시피 이름과 인분(1~20)을 확인해 주세요.');
-  if (recipe.items.some(i=>!Number.isFinite(i.grams)||i.grams<.1||i.grams>100) || recipe.items.reduce((a,i)=>a+i.grams,0)>300) throw new Error('재료별 0.1~100g, 총 300g 이하로 입력해 주세요.');
+  const invalidWeight = recipe.items.some(i => !Number.isFinite(i.grams) || i.grams < MIN_DISPENSE_G || i.grams > 100);
+  const totalCentigrams = recipe.items.reduce((sum, i) => sum + Math.round(i.grams * 100), 0);
+  if (invalidWeight || totalCentigrams > 30_000) throw new Error('재료별 0.2~100g, 총 300g 이하로 입력해 주세요.');
   for (const item of recipe.items) {
     const slot = state.slots.find(s=>s.id === item.slot);
-    if (!slot || slot.name !== item.name || slot.revision !== item.revision || slot.kind !== item.kind) throw new Error('재료가 변경되었습니다. CUSTOM 화면에서 현재 재료로 배합을 확인해 주세요.');
+    if (!slot || slot.name !== item.name || slot.revision !== item.revision || slot.kind !== item.kind) throw new Error('재료가 변경되었습니다. 현재 슬롯을 확인하고 CUSTOM에서 새 배합을 작성해 주세요.');
   }
 }
 function verifyDraft() {
-  if (page === 'custom') draftFromForm();
+  if (page === 'custom') draftFromForm(true);
   verifyRecipe(draft);
+}
+function adjustWeight(input, change) {
+  const grams = (input.valueAsNumber || 0) + change;
+  const clamped = Math.min(Number(input.max), Math.max(0, Math.round(grams * 100) / 100));
+  input.value = String(clamped > 0 && clamped < MIN_DISPENSE_G ? MIN_DISPENSE_G : clamped);
+  input.dispatchEvent(new Event('input', {bubbles: true}));
 }
 async function action(button) {
   const id = button.dataset.id;
   const kind = button.dataset.action;
   if (kind === 'navigate') return navigate(button.dataset.target);
   if (kind === 'view-job') { activeJobId = id; return navigate('progress'); }
-  if (kind === 'control-settings') {
-    showModal('장치 제어 키', `<form id="control-form" class="form-stack">
-      <p class="modal-description">실제 계량을 시작하거나 중단하려면 서버에서 설정한 제어 키를 입력하세요.</p>
-      <label class="field">제어 키<input type="password" name="controlKey" maxlength="128" autocomplete="off"></label>
-      <button type="submit" class="btn primary">적용</button></form>`);
-    return;
-  }
   if (kind === 'new-custom') { freshDraft(); return navigate('custom'); }
-  if (kind === 'close-modal') { modal.close(); return; }
+  if (kind === 'close-modal') { if (!submitting) modal.close(); return; }
   if (kind === 'retry') { await refresh(); return render(); }
   if (kind === 'ai-choice') return sendAiMessage(button.dataset.message);
   if (kind === 'ai-preview') { document.querySelector('#blend-summary')?.scrollIntoView({behavior:'smooth',block:'start'}); return; }
@@ -430,38 +499,41 @@ async function action(button) {
     if (sourcePage === 'ai' && (aiPending || !aiRecipe)) return;
     if (sourcePage !== 'ai') verifyDraft();
     let selected = sourcePage === 'ai' ? structuredClone(aiRecipe) : null;
-    if (selected) verifyRecipe(selected);
+    if (selected) { selected.items = normalizedItems(selected.items); verifyRecipe(selected); }
     await refresh();
     if (page !== sourcePage) return;
     if (sourcePage === 'ai') verifyRecipe(selected);
     else { verifyDraft(); selected = structuredClone(draft); }
     if (usesArduino() && !state.device.ready) throw new Error(deviceStatus());
-    if (usesArduino() && !controlKey) throw new Error('화면 상단의 제어 키를 먼저 입력해 주세요.');
     const unavailable = selected.items.find(i=>!state.slots.find(s=>s.id === i.slot)?.available);
     if (unavailable) throw new Error(`${unavailable.name}: 슬롯 설정과 재료 상태를 확인해 주세요.`);
+    selected.items = dispensingOrder(selected.items);
     approvalRecipe = selected;
     approvalMode = usesArduino() ? 'uart' : 'demo';
-    requestKey = Array.from(crypto.getRandomValues(new Uint8Array(24)), b => b.toString(16).padStart(2, '0')).join('');
+    requestKey = newRequestKey();
     const real = approvalMode === 'uart';
     const confirmation = real
-      ? '빈 컵과 목표 중량을 확인했으며, 실제 장치 작동을 승인합니다.'
+      ? '빈 컵, 재료 잔량과 목표 중량을 확인했으며 실제 계량을 승인합니다.'
       : '목표 중량을 확인했으며 모의 계량을 승인합니다.';
     showModal(real ? '실계량 최종 승인' : '데모 계량 최종 승인',
-      `<p class="modal-description">${esc(selected.name)} · ${selected.servings}인분</p>
+      `<p class="modal-description">${esc(selected.name)} · ${selected.servings}인분<br>분말 먼저, 같은 종류는 적은 양부터 배출합니다.</p>
       ${selected.items.map(i=>`<div class="summary-line"><span>${esc(i.name)} · ${esc(i.slot)}</span><strong>${fmt(i.grams)}g</strong></div>`).join('')}
       <label class="check-row"><input id="approve" type="checkbox"><span>${confirmation}</span></label>`,
       '<div class="modal-actions"><button class="btn secondary" data-action="close-modal">취소</button><button class="btn primary" data-action="start-job" disabled>승인하고 시작</button></div>');
     return;
   }
   if (kind === 'start-job') {
-    if (!document.querySelector('#approve')?.checked || submitting) return;
+    const approval = document.querySelector('#approve');
+    if (!approval?.checked || submitting) return;
     if (!approvalRecipe) throw new Error('승인할 배합을 다시 확인해 주세요.');
     submitting = true;
+    approval.disabled = true;
     try {
       const job = await api('/jobs','POST',{approved:true,request_key:requestKey,recipe:approvalRecipe,device_mode:approvalMode});
-      activeJobId = job.id; modal.close(); await refresh(); navigate('progress');
+      state.jobs = [job, ...state.jobs.filter(existing => existing.id !== job.id)];
+      activeJobId = job.id; modal.close(); navigate('progress');
       toast(job.demo === false ? '제조 요청을 접수했어요.' : '데모 계량을 시작했어요.');
-    } finally { submitting = false; }
+    } finally { submitting = false; approval.disabled = false; }
     return;
   }
   if (kind === 'stop-job') {
@@ -474,6 +546,10 @@ async function action(button) {
 document.addEventListener('click', async event => {
   const button = event.target.closest('button[data-action]');
   if (!button || button.disabled) return;
+  if (button.dataset.action === 'adjust-weight') {
+    adjustWeight(button.closest('.gram-input').querySelector('input'), Number(button.dataset.step));
+    return;
+  }
   const aiAction = page === 'ai' && ['save-recipe', 'confirm'].includes(button.dataset.action);
   if (aiAction && (aiPending || aiActionBusy)) return;
   if (aiAction) { aiActionBusy = true; syncAiView(); }
@@ -485,8 +561,19 @@ document.addEventListener('click', async event => {
     else if (button.isConnected) button.disabled=false;
   }
 });
+document.addEventListener('keydown', event => {
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+  if (!event.target.matches?.('#custom-form .gram-input input:enabled')) return;
+  event.preventDefault();
+  adjustWeight(event.target, event.key === 'ArrowUp' ? 1 : -1);
+});
 document.addEventListener('change', event => {
   if (event.target.id === 'approve') document.querySelector('[data-action="start-job"]').disabled = !event.target.checked;
+  if (event.target.matches?.('#custom-form .gram-input input')) {
+    normalizeWeightInput(event.target);
+    const form = document.querySelector('#custom-form');
+    if (form.checkValidity()) { draftFromForm(); document.querySelector('#blend-summary').innerHTML=summary(draft); }
+  }
 });
 document.addEventListener('input', event => {
   if (event.target.id === 'ai-message') aiInput = event.target.value;
@@ -498,16 +585,9 @@ document.addEventListener('input', event => {
   }
 });
 document.addEventListener('submit', async event => {
-  if (!['custom-form','ai-chat-form','slot-form','control-form'].includes(event.target.id)) return;
+  if (!['custom-form','ai-chat-form','slot-form'].includes(event.target.id)) return;
   event.preventDefault();
   const form = event.target;
-  if (form.id === 'control-form') {
-    controlKey = form.elements.controlKey.value.trim();
-    form.reset();
-    modal.close();
-    toast(controlKey ? '제어 키를 적용했어요.' : '제어 키를 지웠어요.');
-    return;
-  }
   if (form.id === 'ai-chat-form') { await sendAiMessage(form.elements.message.value); return; }
   const submit = form.querySelector('[type="submit"]');
   if (submit.disabled) return;
@@ -523,31 +603,46 @@ document.addEventListener('submit', async event => {
     else toast(error.message);
   } finally { if (submit.isConnected) submit.disabled=false; }
 });
-modal.addEventListener('click', event => { if (event.target === modal) {const r=modal.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom) modal.close();} });
+modal.addEventListener('cancel', event => { if (submitting) event.preventDefault(); });
+modal.addEventListener('click', event => { if (!submitting && event.target === modal) {const r=modal.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom) modal.close();} });
+document.querySelector('.skip').addEventListener('click', event => { event.preventDefault(); main.focus(); });
 window.addEventListener('hashchange', async () => {
   page=location.hash.slice(1)||'dashboard';
-  try {await refresh();render(); window.scrollTo({top:0});main.focus({preventScroll:true});} catch(e){toast(e.message);}
+  try { await refresh(); } catch (error) { toast(error.message); }
+  render(); window.scrollTo({top:0}); main.focus({preventScroll:true});
 });
 async function init() {
   try { await refresh(); render(); }
   catch (error) { main.innerHTML=`<section class="card error-panel"><h1>주방에 연결하지 못했어요.</h1><p>${esc(error.message)}</p><button class="btn primary" data-action="retry">다시 연결하기</button></section>`; }
 }
 await init();
+let pollTick = 0;
 setInterval(async () => {
+  const regularPoll = ++pollTick % 4 === 0;
   if (refreshing || document.hidden || modal.open) return;
+  const wasRunning = state.jobs.some(activeJob);
+  if (!regularPoll && !(page === 'progress' && wasRunning)) return;
   refreshing=true;
   try {
-    const previous=state.jobs.find(j=>j.id === activeJobId)?.status;
-    const wasRunning=state.jobs.some(activeJob);
+    const previous=state.jobs.find(j=>j.id === activeJobId);
     const previousSlots=JSON.stringify(state.slots);
     await refresh();
     if (page === 'progress') {
-      render();
-      if (previous === 'running' && state.jobs.find(j=>j.id===activeJobId)?.status==='completed') toast('계량을 완료했어요.');
+      const current = state.jobs.find(j=>j.id === activeJobId);
+      if (current && activeJob(current) && document.querySelector('#live-weight')
+          && previous?.id === current.id && previous.status === current.status
+          && jobNote(previous) === jobNote(current) && jobResults(previous) === jobResults(current)) {
+        updateProgressReadout(current);
+      } else {
+        render();
+      }
+      if (previous?.status === 'running' && current?.status === 'completed') toast('계량을 완료했어요.');
     } else if ((['history', 'dashboard'].includes(page) && (wasRunning || state.jobs.some(activeJob)))
                || (['dashboard', 'ingredients'].includes(page) && JSON.stringify(state.slots) !== previousSlots)) {
       render();
     }
-  } catch (error) { if (page === 'progress') toast(error.message); }
+  } catch (error) {
+    if (page === 'progress') toast(error.message);
+  }
   finally {refreshing=false;}
-}, 1000);
+}, 250);

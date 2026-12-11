@@ -1,4 +1,4 @@
-"""로드셀 없이 Mega의 한 슬롯을 시간 기반으로 시험합니다. Flask를 중지한 뒤 사용하세요."""
+"""Mega 상태와 로드셀 원시값을 읽거나 한 슬롯을 단독 시험합니다."""
 import argparse
 import json
 import os
@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from uart_device import SLOT_IDS, decode_status  # noqa: E402
+from uart_device import MAX_MANUAL_MS, SLOT_IDS, decode_status  # noqa: E402
 
 
 class ManualLink:
@@ -53,16 +53,16 @@ class ManualLink:
 
 
 def main():
-    parser = argparse.ArgumentParser(description='로드셀 없이 Mega 단독 시간 시험 (Flask 중지 필요)')
+    parser = argparse.ArgumentParser(description='Mega 상태 조회와 단독 구동 시험 (Flask 중지 필요)')
     parser.add_argument('--port', required=True, help='Pi 예: /dev/ttyACM0, Windows 예: COM8')
     sub = parser.add_subparsers(dest='action', required=True)
-    sub.add_parser('status', help='수위 원시값과 장치 상태 조회')
+    sub.add_parser('status', help='로드셀·수위 원시값과 장치 상태 조회')
     run = sub.add_parser('run', help='한 슬롯을 지정한 시간(ms) 동안 시험')
     run.add_argument('slot', choices=SLOT_IDS)
-    run.add_argument('duration_ms', type=int, help='1~10000 ms')
+    run.add_argument('duration_ms', type=int, help=f'1~{MAX_MANUAL_MS} ms')
     args = parser.parse_args()
-    if args.action == 'run' and not 1 <= args.duration_ms <= 10000:
-        parser.error('duration_ms는 1~10000이어야 합니다.')
+    if args.action == 'run' and not 1 <= args.duration_ms <= MAX_MANUAL_MS:
+        parser.error(f'duration_ms는 1~{MAX_MANUAL_MS}이어야 합니다.')
 
     import serial
     job_id = None

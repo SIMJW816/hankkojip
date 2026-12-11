@@ -1,4 +1,5 @@
 import os
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app import create_app
+
+
+class StartupTests(unittest.TestCase):
+    def test_default_and_explicit_server_addresses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for settings, expected in [
+                ({}, ('0.0.0.0', 8001)),
+                ({'HOST': '127.0.0.1', 'PORT': '5050'}, ('127.0.0.1', 5050)),
+            ]:
+                with self.subTest(settings=settings):
+                    env = {'DEVICE_MODE': 'demo', 'DATABASE_PATH': str(Path(directory) / 'test.sqlite3'), **settings}
+                    with patch.dict(os.environ, env, clear=True), patch('flask.app.Flask.run') as run:
+                        runpy.run_path(str(Path(__file__).resolve().parents[1] / 'app.py'), run_name='__main__')
+                    run.assert_called_once_with(host=expected[0], port=expected[1], debug=False)
 
 
 class AppTests(unittest.TestCase):
@@ -23,8 +38,8 @@ class AppTests(unittest.TestCase):
     def state(self):
         return self.client.get('/api/state').get_json()
 
-    def recipe(self):
-        slot = next(s for s in self.state()['slots'] if s['id'] == 'P1')
+    def recipe(self, slot_id='P1'):
+        slot = next(s for s in self.state()['slots'] if s['id'] == slot_id)
         return dict(name='직접 만든 배합', servings=2, mode='CUSTOM', items=[dict(slot=slot['id'], name=slot['name'], kind=slot['kind'], revision=slot['revision'], grams=2.5)])
 
     def start(self, key='one', recipe=None, approved=True):
@@ -37,6 +52,11 @@ class AppTests(unittest.TestCase):
             self.assertIn('frame-ancestors', response.headers['Content-Security-Policy'])
             response.close()
         self.assertEqual(self.client.get('/api/state').headers['Cache-Control'], 'no-store')
+
+    def test_default_slot_ingredients(self):
+        self.assertEqual([(s['id'], s['name']) for s in self.state()['slots']],
+                         [('P1', '설탕'), ('P2', '후추'), ('P3', '소금'), ('P4', '고춧가루'),
+                          ('L1', '간장'), ('L2', '식초')])
 
     def test_recipe_crud_persists_and_favorites(self):
         recipe = self.recipe()
@@ -51,6 +71,19 @@ class AppTests(unittest.TestCase):
         self.assertEqual(new_client.get('/api/state').get_json()['recipes'][0]['name'], '수정한 배합')
         self.assertEqual(self.client.delete('/api/recipes/' + stored['id']).status_code, 200)
         self.assertEqual(self.state()['recipes'], [])
+
+    def test_web_and_mobile_share_recipes_and_manufacturing_jobs(self):
+        mobile = self.app.test_client()
+        recipe = self.client.post('/api/recipes', json=self.recipe()).get_json()
+        self.assertEqual(mobile.get('/api/state').get_json()['recipes'], [recipe])
+
+        request = dict(recipe=recipe, approved=True, request_key='shared-request')
+        started = mobile.post('/api/jobs', json=request)
+        self.assertEqual(started.status_code, 201)
+        job = started.get_json()
+        self.assertEqual(self.state()['jobs'][0]['id'], job['id'])
+        self.assertEqual(self.client.post('/api/jobs', json=request).get_json()['id'], job['id'])
+        self.assertEqual(self.client.post('/api/jobs', json=dict(request, request_key='other-request')).status_code, 409)
 
     def test_favorite_after_slot_change_preserves_recipe_and_manufacturing_validation(self):
         stored = self.client.post('/api/recipes', json=self.recipe()).get_json()
@@ -81,9 +114,69 @@ class AppTests(unittest.TestCase):
         recipe['items'][0]['slot'] = ['P1']
         self.assertEqual(self.client.post('/api/recipes', json=recipe).status_code, 400)
 
+    def test_recipe_validates_integer_revision_and_exact_weight_limit(self):
+        recipe = self.recipe()
+        for revision in [True, 1.0]:
+            with self.subTest(revision=revision):
+                recipe['items'][0]['revision'] = revision
+                self.assertEqual(self.client.post('/api/recipes', json=recipe).status_code, 400)
+        recipe['items'] = [dict(slot=s['id'], name=s['name'], kind=s['kind'], revision=s['revision'], grams=g)
+                           for s, g in zip(self.state()['slots'], [80.09, 100, 100, 19.91])]
+        self.assertEqual(self.client.post('/api/recipes', json=recipe).status_code, 201)
+        recipe['items'][0]['grams'] = 80.10
+        self.assertEqual(self.client.post('/api/recipes', json=recipe).status_code, 400)
+
     def test_requires_explicit_approval(self):
         self.assertEqual(self.start(approved=False).status_code, 400)
         self.assertEqual(self.state()['jobs'], [])
+
+    def test_manufacturing_orders_powder_first_then_each_kind_by_weight(self):
+        slots = {s['id']: s for s in self.state()['slots']}
+        source = [('L1', 0.5), ('P2', 2), ('P1', 5), ('L2', 0.5), ('P4', 2), ('P3', 1)]
+        expected = ['P3', 'P2', 'P4', 'P1', 'L1', 'L2']
+        for mode in ('AI', 'CUSTOM'):
+            with self.subTest(mode=mode):
+                items = [dict(slot=slot, grams=weight,
+                              **{k: slots[slot][k] for k in ('name', 'kind', 'revision')})
+                         for slot, weight in source]
+                recipe = dict(name='순서 확인', servings=1, mode=mode, items=items)
+                response = self.start(key=mode, recipe=recipe)
+                self.assertEqual(response.status_code, 201)
+                job = response.get_json()
+                self.assertEqual([i['slot'] for i in job['items']], expected)
+                self.now[0] += 2.5
+                progress = self.state()['jobs'][0]
+                self.assertEqual(progress['phase'], 'settling')
+                self.assertFalse(progress['items'][0]['done'])
+                self.assertEqual(progress['items'][1]['actual'], 0)
+                self.now[0] += 2.9
+                progress = self.state()['jobs'][0]
+                self.assertEqual(progress['phase'], 'settling')
+                self.assertEqual(progress['items'][1]['actual'], 0)
+                self.now[0] += 0.2
+                progress = self.state()['jobs'][0]
+                self.assertTrue(progress['items'][0]['done'])
+                self.assertFalse(progress['items'][1]['done'])
+                self.now[0] += 30
+                self.assertEqual(self.state()['jobs'][0]['status'], 'completed')
+                self.assertEqual(self.start(key=mode, recipe=recipe).get_json()['id'], job['id'])
+
+    def test_zero_is_unused_and_positive_amounts_below_point_two_gram_are_adjusted(self):
+        self.client.put('/api/slots/P1', json=dict(name='', available=False))
+        slots = {s['id']: s for s in self.state()['slots']}
+        source = [('P1', 0), ('P2', 0.01), ('P3', 0.19), ('P4', 0.2), ('L1', 0.21), ('L2', 0.49)]
+        items = [dict(slot=slot, grams=weight,
+                      **{k: slots[slot][k] for k in ('name', 'kind', 'revision')})
+                 for slot, weight in source]
+        recipe = dict(name='최소 중량', servings=1, mode='CUSTOM', items=items)
+        saved = self.client.post('/api/recipes', json=recipe)
+        self.assertEqual(saved.status_code, 201)
+        self.assertEqual([(i['slot'], i['grams']) for i in saved.json['items']],
+                         [('P2', 0.2), ('P3', 0.2), ('P4', 0.2), ('L1', 0.21), ('L2', 0.49)])
+        started = self.start(recipe=recipe)
+        self.assertEqual(started.status_code, 201)
+        self.assertEqual([(i['slot'], i['grams']) for i in started.json['items']],
+                         [('P2', 0.2), ('P3', 0.2), ('P4', 0.2), ('L1', 0.21), ('L2', 0.49)])
 
     def test_duplicate_and_parallel_jobs(self):
         first = self.start().get_json()
@@ -123,17 +216,17 @@ class AppTests(unittest.TestCase):
 
     def test_slot_updates_and_stale_recipe_even_if_name_restored(self):
         recipe = self.recipe()
-        for name in ['다른 양념', '소금']:
+        for name in ['다른 양념', '설탕']:
             self.assertEqual(self.client.put('/api/slots/P1', json=dict(name=name, available=True)).status_code, 200)
         self.assertEqual(self.start(recipe=recipe).status_code, 400)
-        self.assertEqual(self.client.put('/api/slots/P1', json=dict(name='소금', available=False)).status_code, 200)
+        self.assertEqual(self.client.put('/api/slots/P1', json=dict(name='설탕', available=False)).status_code, 200)
         self.assertEqual(self.start().status_code, 400)
 
     def test_slots_cannot_change_during_manufacture(self):
         self.start()
-        response = self.client.put('/api/slots/P1', json=dict(name='설탕', available=True))
+        response = self.client.put('/api/slots/P1', json=dict(name='소금', available=True))
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(next(s['name'] for s in self.state()['slots'] if s['id'] == 'P1'), '소금')
+        self.assertEqual(next(s['name'] for s in self.state()['slots'] if s['id'] == 'P1'), '설탕')
 
     def suggestion(self):
         return self.client.post('/api/suggestions', json=dict(dish='볶음', servings=2, taste='spicy'))
@@ -184,12 +277,12 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.state()['jobs'], [])
 
     def test_ai_unavailable_and_changed_slots(self):
-        self.client.put('/api/slots/P1', json=dict(name='소금', available=False))
+        self.client.put('/api/slots/P1', json=dict(name='설탕', available=False))
         with patch('app.generate_suggestion', return_value=self.ai_result()):
             self.assertEqual(self.suggestion().status_code, 502)
-        self.client.put('/api/slots/P1', json=dict(name='소금', available=True))
+        self.client.put('/api/slots/P1', json=dict(name='설탕', available=True))
         def change(*args):
-            self.client.put('/api/slots/P1', json=dict(name='설탕', available=True))
+            self.client.put('/api/slots/P1', json=dict(name='소금', available=True))
             return self.ai_result()
         with patch('app.generate_suggestion', side_effect=change):
             self.assertEqual(self.suggestion().status_code, 409)
@@ -222,6 +315,18 @@ class AppTests(unittest.TestCase):
         result.update(changes)
         return result
 
+    def test_ai_suggestion_applies_minimum_and_omits_zero(self):
+        result = self.chat_result(ready=True, name='소량 배합', servings=1,
+                                  items=[dict(slot=slot, grams=grams) for slot, grams in
+                                         [('P1', 0), ('P2', 0.01), ('P3', 0.19),
+                                          ('P4', 0.2), ('L1', 0.21), ('L2', 0.49)]])
+        with patch('app.generate_chat', return_value=result):
+            response = self.chat('소량 배합해줘')
+        self.assertEqual(response.status_code, 200)
+        items = response.json['recipe']['items']
+        self.assertEqual([(i['slot'], i['grams']) for i in items],
+                         [('P2', 0.2), ('P3', 0.2), ('P4', 0.2), ('L1', 0.21), ('L2', 0.49)])
+
     def test_chat_food_recommendation_without_registered_ingredients(self):
         for slot in self.state()['slots']:
             self.client.put('/api/slots/' + slot['id'], json=dict(name='', available=False))
@@ -236,11 +341,11 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.state()['jobs'], [])
 
     def test_chat_follow_up_and_validated_recipe(self):
-        previous = dict(self.recipe(), mode='AI')
+        previous = dict(self.recipe('P3'), mode='AI')
         history = [dict(role='user', content='볶음밥 2인분 양념 추천해줘'),
                    dict(role='assistant', content='소금 2.5g을 추천해요.')]
         result = self.chat_result(ready=True, name='덜 짠 볶음밥', servings=2,
-                                  items=[dict(slot='P1', grams=1.5)], message='소금을 줄였어요.')
+                                  items=[dict(slot='P3', grams=1.5)], message='소금을 줄였어요.')
         with patch('app.generate_chat', return_value=result) as generate:
             response = self.chat('좀 덜 짜게 해줘', history=history, current_recipe=previous)
         self.assertEqual(response.status_code, 200)
@@ -265,7 +370,7 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(self.client.post('/api/ai/chat', json=body).status_code, 400)
                 generate.assert_not_called()
         previous = self.recipe()
-        self.client.put('/api/slots/P1', json=dict(name='설탕', available=True))
+        self.client.put('/api/slots/P1', json=dict(name='소금', available=True))
         with patch('app.generate_chat') as generate:
             response = self.chat('덜 짜게', current_recipe=previous)
             self.assertEqual(response.status_code, 409)
@@ -281,7 +386,7 @@ class AppTests(unittest.TestCase):
             with self.subTest(result=result), patch('app.generate_chat', return_value=result):
                 self.assertEqual(self.chat().status_code, 502)
         def change(*args):
-            self.client.put('/api/slots/P1', json=dict(name='설탕', available=True))
+            self.client.put('/api/slots/P1', json=dict(name='소금', available=True))
             return self.chat_result(ready=True, name='배합', servings=2, items=[dict(slot='P1', grams=1)])
         with patch('app.generate_chat', side_effect=change):
             self.assertEqual(self.chat().status_code, 409)

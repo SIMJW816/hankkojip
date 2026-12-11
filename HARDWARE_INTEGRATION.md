@@ -31,14 +31,16 @@ Arduino Uno R3 / R4
 2. [hankkojip_uart.ino](firmware/hankkojip_uart/hankkojip_uart.ino)를 Arduino IDE에서 엽니다. **Uno R3**는 `Arduino AVR Boards → Arduino Uno`를 선택합니다. Library Manager에서 **ArduinoJson 6.21.5**를 설치합니다. CLI에서는 아래처럼 검증합니다.
 
    ```sh
-   arduino-cli core install arduino:avr
+   arduino-cli core update-index
+   arduino-cli core install arduino:avr@1.8.8
+   arduino-cli lib update-index
    arduino-cli lib install "ArduinoJson@6.21.5"
    arduino-cli compile --fqbn arduino:avr:uno firmware/hankkojip_uart
    ```
 
    Uno R4를 쓰는 경우 `Arduino UNO R4 Boards`와 ArduinoJson 7.4.3을 사용합니다. CLI의 보드 이름은 Minima가 `arduino:renesas_uno:minima`, WiFi가 `arduino:renesas_uno:unor4wifi`입니다.
 
-   VS Code의 IntelliSense에서는 `ARDUINO_AVR_UNO`를 설정해 AVR용 코드를 선택합니다.
+   VS Code의 **C/C++: Select a Configuration...**에서 접속 환경에 맞게 **Arduino Uno R3 (Linux)** 또는 **Arduino Uno R3 (macOS)**를 선택합니다. [코어·라이브러리 설치 경로](firmware/hankkojip_mega/README.md#컴파일과-업로드)
 
 3. [board_config.h](firmware/hankkojip_uart/board_config.h)의 HX711 핀 두 개를 설정합니다. 배출기 전원을 분리하고 `ENABLE_DISPENSING=false`인 스케치를 업로드합니다. 로드셀의 A 채널(gain 128)을 사용하며 센서 배선도에 맞춰 전원과 신호를 연결합니다. Pi에서 [서버 가상환경과 의존성](README.md#실행)을 설치합니다. Flask를 띄우기 전 아래 명령으로 UART를 열고 `GET_STATUS` 예시를 입력합니다. 재요청할 때마다 `seq`를 올리세요.
 
@@ -50,18 +52,17 @@ Arduino Uno R3 / R4
    {"v":1,"command":"GET_STATUS","session":"0123456789abcdef0123456789abcdef","seq":1,"ack":0}
    ```
 
-4. 빈 받침대에서 읽은 안정된 `raw`를 `EMPTY_PLATFORM_RAW`에, 기준 추를 올린 전후의 raw 차이를 기준 추 g으로 나눈 값을 `COUNTS_PER_G`에 기록합니다. 부호를 보존하고 여러 기준 추에서 확인합니다. 빈 컵의 중량 범위와 허용 최대 중량, 측정 안정 시간, 통신 단절 정지 시간은 시험값으로 채웁니다.
+4. 빈 받침대에서 읽은 안정된 `raw`를 `EMPTY_PLATFORM_RAW`에, 기준 추를 올린 전후의 raw 차이를 기준 추 g으로 나눈 값을 `COUNTS_PER_G`에 기록합니다. 부호를 보존하고 여러 기준 추에서 확인합니다. 허용 최대 중량, 측정 안정 시간, 통신 단절 정지 시간은 시험값으로 채웁니다.
 5. 아래 배선 예와 [시험 설정 표](#6-장치-시험으로-정할-설정)를 참고해 `board_config.h`의 핀·시간·센서 보정값을 입력합니다. `SLOTS`는 `P1`, `P2`, `P3`, `P4`, `L1`, `L2` 순서입니다. 첫 시험에서는 확인할 슬롯만 `installed=true`로 설정합니다.
-6. 모터·펌프 전원을 끈 상태에서 입력값을 확인한 뒤, 구동 시험 시 `ENABLE_DISPENSING=true`로 설정한 스케치를 업로드합니다. Pi의 프로젝트 루트 `.env`에 아래 설정을 입력합니다. `UART_CONTROL_TOKEN`에는 `secrets.token_urlsafe(32)` 등으로 생성한 32~128자 문자열을 사용합니다.
+6. 모터·펌프 전원을 끈 상태에서 입력값을 확인한 뒤, 구동 시험 시 `ENABLE_DISPENSING=true`로 설정한 스케치를 업로드합니다. Pi의 프로젝트 루트 `.env`에 아래 설정을 입력합니다.
 
    ```dotenv
    DEVICE_MODE=uart
    UART_PORT=/dev/serial0
    UART_BAUD=115200
-   UART_CONTROL_TOKEN=
    ```
 
-7. 시리얼 모니터를 닫고 Pi에서 `.venv/bin/python app.py`를 실행합니다. 웹 상단 **제어 키** 또는 Flutter의 **서버 연결 → 실계량 제어 키**에 키를 입력합니다. 같은 시험망의 휴대폰을 연결하려면 서버를 Pi의 시험망 주소에 바인딩합니다. 제어 키가 전송되는 서버를 인터넷에 바로 공개하지 마세요. 시리얼 포트는 서버 프로세스 하나가 엽니다. 빈 컵을 놓고 장치가 준비되었을 때 한 슬롯으로 첫 계량을 승인합니다.
+7. 시리얼 모니터를 닫고 Pi에서 `.venv/bin/python app.py`를 실행합니다. 앱의 **서버 연결**에서 Pi의 주소를 입력합니다. 서버에 접속할 수 있는 기기는 계량을 승인할 수 있으므로 신뢰할 수 있는 내부 시험망에서 사용합니다. 시리얼 포트는 서버 프로세스 하나가 엽니다. 빈 컵을 놓고 장치가 준비되었을 때 한 슬롯으로 첫 계량을 승인합니다.
 
 ### Uno R3 핀 배정 예
 
@@ -97,12 +98,13 @@ ULN2003의 입력이 4개씩 필요해 분말부에만 16개 출력이 쓰입니
 
 | 데이터 | 필드 | 용도 |
 | --- | --- | --- |
-| 연결과 준비 | `ready`, `safe` | 빈 컵과 설정 확인, 배출 출력 정지 여부 |
+| 연결과 준비 | `ready`, `safe` | 설정 및 로드셀 안정 상태, 배출 출력 정지 여부. 컵 유무는 자동 판정하지 않음 |
 | 장치 한계와 재료 감지 | `max_total_g`, `slots.{id}.{min_g,max_g,present}` | `present`는 수위 충분 `true`, 부족 `false`, 분말은 `null` |
 | 센서와 잔량 | `has_level_sensor`, `remaining_pct`, `sensor_raw` | 분말 센서 미사용, 액체 잔량 추정치 및 보정용 원시 센서값 |
 | 현재 또는 마지막 작업 | `job.id`, `job.phase` | 영점·배출·무게 안정·중단·종료 상태 |
+| 시작 컵 무게 | `job.tare_g` | 영점 조정이 끝난 뒤 작업별로 보고하는 빈 컵 무게(g) |
 | 현재 계량 | `job.current_slot`, `job.live_g` | 해당 재료의 진행 중 측정값 |
-| 재료별 확정값 | `job.items[].{slot,target_g,actual_g,done}` | 목표와 실측을 기록하며 미측정값은 `null` |
+| 재료별 확정값 | `job.items[].{slot,target_g,actual_g,done,error_code}` | 목표와 실측을 기록하며 미측정값은 `null`, 처리된 재료의 문제 사유는 선택적으로 보고 |
 | 오류 | `error_code`, `job.error_code` | 보드 준비 실패 또는 작업 실패 사유 |
 | 원시값 | `raw` | HX711 보정용 카운트 |
 
@@ -126,9 +128,9 @@ ULN2003의 입력이 4개씩 필요해 분말부에만 16개 출력이 쓰입니
 
 ### 잔량과 실제 배출 확인
 
-- 분말통은 `잔량 미측정`으로 표시합니다. 사용자가 해당 슬롯을 사용 허용하면 선택할 수 있으며, 분말통의 실제 배출은 저울에서 감지한 무게 증가로 확인합니다.
+- 분말통은 `잔량 육안 확인`으로 표시합니다. 사용자가 해당 슬롯을 사용 허용하면 선택할 수 있으며, 분말통의 실제 배출은 저울에서 감지한 무게 증가로 확인합니다.
 - 액체는 아날로그 수위센서의 빈 통·가득 찬 통 ADC 값으로 잔량을 추정합니다. 디지털 수위센서는 설정한 보충 기준을 넘었는지만 표시합니다.
-- 통이 비었거나 막혀서 설정 시간 안에 무게 증가량이 최소 기준을 넘지 않으면 해당 작업을 중단합니다.
+- 설정 시간 안에 무게 증가량이 최소 기준을 넘지 않거나 최대 배출 시간에 도달하면 해당 출력을 끄고 실측값을 기록한 뒤 다음 재료로 진행합니다. 액체 부족이 감지되면 해당 펌프를 끄고 다음 재료로 진행합니다. 재료별 실패가 있으면 최종 작업은 오류로 기록합니다.
 
 ## 4. 서버에서 Arduino로 보내는 값
 
@@ -198,16 +200,16 @@ Arduino에는 슬롯과 목표 중량을 전달하고, 음식명·재료명·인
 | `POWDERS[]` | P1~P4의 회전 방향 `reverse`와 반스텝 간격 `intervalUs` |
 | `LIQUIDS[]` | 펌프 제어 핀·극성, 수위센서 입력 방식·핀·보정값 또는 디지털 감지 극성 |
 | 로드셀 보정값 | 센서 원시값을 g으로 변환하는 기준 |
-| `SLOTS[].cutoffG` | 잔류 낙하·액적을 고려해 목표 중량보다 먼저 정지할 g 수치 |
+| `SLOTS[].cutoffG`, `toleranceG` | 기존 배열 형식과의 호환용으로 남아 있으며 목표 중량 판정에는 사용하지 않음 |
 | 무게 안정 판정 | 측정 변화량과 유지 시간 |
 | 무게 증가 없음 판정 | 배출 실패를 판단할 시간·변화량 |
-| 최대 배출 시간 | 무한 동작 방지 |
-| 허용 오차·최대 중량 | 완료 판정과 과다 배출 방지 |
+| 최대 배출 시간 | 같은 재료의 대기와 추가 배출을 포함한 시간 제한 |
+| 최대 중량 | 과다 배출 방지 |
 | 통신 제한 시간 | 서버는 정상 응답을 받은 후 0.2초 간격으로 상태를 조회합니다. 실제 응답 시간을 재고 정지 기준을 설정합니다. |
 
 아날로그 수위센서는 Arduino의 `AnalogReadSerial` 예제로 빈 통과 가득 찬 통의 ADC 값을 기록합니다. 구동 설정 후 `STATUS.slots.{id}.sensor_raw`에서도 액체 ADC 값 또는 디지털 `0/1`을 확인합니다. [Arduino AnalogReadSerial 예제](https://docs.arduino.cc/built-in-examples/basics/AnalogReadSerial/)
 
-현재 서버의 재료별 0.1~100g·총 300g 제한은 데모 기준입니다. 실제 장치의 최소 계량 가능량·최대 중량·허용 오차로 확정된 값이 아닙니다. 재료 종류에 따른 배출 특성도 실측해야 합니다.
+현재 서버의 재료별 0.2~100g·총 300g 제한은 입력 기준입니다. 실제 장치의 계량 정확도·최대 중량·허용 오차로 확정된 값이 아닙니다. 재료 종류와 소량 배출 시의 잔류 낙하·액적도 실측해야 합니다.
 
 ## 7. 소스에서 맡는 역할
 

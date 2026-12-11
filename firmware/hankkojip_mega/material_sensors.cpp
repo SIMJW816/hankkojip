@@ -16,9 +16,10 @@ Reading liquid(uint8_t index, unsigned long now) {
 
   liquidAt[index] = now;
   const auto &cfg = Board::LIQUIDS[index];
-  if (cfg.levelInput == Board::LevelInput::Analog) {
+  if (cfg.levelInput == Board::LevelInput::Analog || cfg.levelInput == Board::LevelInput::AnalogRaw) {
     const int16_t raw = analogRead(cfg.levelPin);
-    if (cfg.emptyRaw == cfg.fullRaw || cfg.minPercent == 0 || cfg.minPercent > 100) {
+    if (cfg.levelInput == Board::LevelInput::AnalogRaw || cfg.emptyRaw == cfg.fullRaw
+        || cfg.minPercent == 0 || cfg.minPercent > 100) {
       value = {raw, -1, false};
       return value;
     }

@@ -103,10 +103,9 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
   final address = TextEditingController(
     text: const String.fromEnvironment(
       'API_BASE_URL',
-      defaultValue: 'http://127.0.0.1:8000',
+      defaultValue: 'http://192.168.0.146:8001',
     ),
   );
-  final controlKey = TextEditingController();
   Api? api;
   Json? data;
   String? error;
@@ -131,9 +130,12 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    connect();
-    timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (api != null && foreground && !busy && !polling) refresh();
+    perform(connect, refreshAfter: false);
+    timer = Timer.periodic(const Duration(milliseconds: 250), (timer) {
+      if (api == null || !foreground || busy || polling) return;
+      if (timer.tick % 4 == 0 || (tab == 3 && rows('jobs').any(isActiveJob))) {
+        refresh();
+      }
     });
   }
 
@@ -148,7 +150,6 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
     timer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     address.dispose();
-    controlKey.dispose();
     super.dispose();
   }
 
@@ -158,10 +159,21 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
     }
   }
 
+  Future<Json> fetchState(Api current) async {
+    final state = await current.call('/state');
+    for (final key in ['slots', 'recipes', 'jobs']) {
+      final rows = state[key];
+      if (rows is! List || rows.any((row) => row is! Json)) {
+        throw ApiException('주방 상태를 확인할 수 없는 서버 응답입니다.');
+      }
+    }
+    return state;
+  }
+
   Future<void> connect() async {
     try {
-      final next = Api(address.text.trim(), controlKey: controlKey.text.trim());
-      final state = await next.call('/state');
+      final next = Api(address.text.trim());
+      final state = await fetchState(next);
       if (mounted) {
         setState(() {
           api = next;
@@ -170,20 +182,21 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          error = '$e';
-        });
+      if (!mounted) return;
+      if (api != null) {
+        message(e);
+      } else {
+        setState(() => error = '$e');
       }
     }
   }
 
   Future<void> refresh() async {
-    if (polling) return;
-    polling = true;
     final current = api;
+    if (polling || current == null) return;
+    polling = true;
     try {
-      final state = await current!.call('/state');
+      final state = await fetchState(current);
       if (mounted && current == api) {
         setState(() {
           data = state;
@@ -201,14 +214,17 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> perform(Future<void> Function() action) async {
+  Future<void> perform(
+    Future<void> Function() action, {
+    bool refreshAfter = true,
+  }) async {
     if (busy) return;
     setState(() {
       busy = true;
     });
     try {
       await action();
-      await refresh();
+      if (refreshAfter) await refresh();
     } catch (e) {
       message(e);
     } finally {
@@ -235,18 +251,9 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
               const SizedBox(height: 16),
               TextField(
                 controller: address,
-                onChanged: (_) => controlKey.clear(),
                 autocorrect: false,
                 keyboardType: TextInputType.url,
                 decoration: const InputDecoration(labelText: 'Flask 서버 주소'),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: controlKey,
-                obscureText: true,
-                autocorrect: false,
-                enableSuggestions: false,
-                decoration: const InputDecoration(labelText: '실계량 제어 키'),
               ),
             ],
           ),
@@ -259,7 +266,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
           FilledButton(
             onPressed: () {
               Navigator.pop(context);
-              perform(connect);
+              perform(connect, refreshAfter: false);
             },
             child: const Text('연결'),
           ),
@@ -308,6 +315,32 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
       message(deviceStatus);
       return;
     }
+    final originalItems = (recipe['items'] as List).cast<Json>();
+    if (originalItems.any((item) {
+      final value = item['grams'];
+      return value is! num || !value.isFinite || value < 0 || value > 100;
+    })) {
+      message('재료 중량은 0~100g으로 입력해 주세요.');
+      return;
+    }
+    final items = <Json>[
+      for (final item in originalItems)
+        if ((item['grams'] as num) > 0)
+          {...item, 'grams': max(0.2, item['grams'] as num)},
+    ];
+    if (items.isEmpty) {
+      message('한 가지 이상의 재료 중량을 입력해 주세요.');
+      return;
+    }
+    final order = List<int>.generate(items.length, (i) => i)
+      ..sort((a, b) {
+        final aPowder = items[a]['kind'] == 'powder';
+        final bPowder = items[b]['kind'] == 'powder';
+        if (aPowder != bPowder) return aPowder ? -1 : 1;
+        final weight = (items[a]['grams'] as num).compareTo(items[b]['grams'] as num);
+        return weight != 0 ? weight : a.compareTo(b);
+      });
+    final orderedRecipe = {...recipe, 'items': [for (final i in order) items[i]]};
     // Generated once per approval session, retained on network failures/retries.
     final key = List.generate(
       24,
@@ -332,7 +365,8 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('${recipe['name']} · ${recipe['servings']}인분'),
-                    ...((recipe['items'] as List).map(
+                    const Text('분말 먼저, 같은 종류는 적은 양부터 배출합니다.'),
+                    ...((orderedRecipe['items'] as List).map(
                       (i) => Padding(
                         padding: const EdgeInsets.symmetric(vertical: 6),
                         child: Text(
@@ -344,7 +378,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
                       contentPadding: EdgeInsets.zero,
                       title: Text(
                         real
-                            ? '빈 컵과 목표 중량을 확인했으며, 실제 장치 작동을 승인합니다.'
+                            ? '빈 컵, 재료 잔량과 목표 중량을 확인했으며 실제 계량을 승인합니다.'
                             : '목표 중량을 확인했으며 모의 계량을 승인합니다.',
                       ),
                       value: approved,
@@ -386,7 +420,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
                               'approved': true,
                               'device_mode': real ? 'uart' : 'demo',
                               'request_key': key,
-                              'recipe': recipe,
+                              'recipe': orderedRecipe,
                             },
                           );
                           if (dialogContext.mounted) {
@@ -505,7 +539,12 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
         title: Text('한꼬집 · ${pages[tab]}'),
         actions: [
           IconButton(
-            onPressed: busy ? null : () => perform(refresh),
+            onPressed: busy
+                ? null
+                : () => perform(
+                    api == null ? connect : refresh,
+                    refreshAfter: false,
+                  ),
             icon: const Icon(Icons.refresh),
             tooltip: '새로고침',
           ),
@@ -663,13 +702,18 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
   Widget slotCard(Json slot) {
     var availability = slot['available'] == 1 ? '사용 가능' : '보충 필요';
     final atCenter = usesArduino && slot['check_at_center'] == true;
+    final hasLevelSensor = slot['has_level_sensor'];
     final percent = slot['remaining_pct'];
-    if (usesArduino && slot['has_level_sensor'] == false) {
-      availability = '잔량 미측정';
-    } else if (atCenter) {
+    if (atCenter) {
       availability = '중앙에서 확인';
-    } else if (usesArduino && slot['material_present'] == null) {
-      availability = '센서 확인 불가';
+    } else if (usesArduino &&
+        (hasLevelSensor == false ||
+            (slot['kind'] == 'powder' && hasLevelSensor == null))) {
+      availability = '잔량 육안 확인';
+    } else if (usesArduino &&
+        hasLevelSensor == true &&
+        slot['material_present'] == null) {
+      availability = '잔량 확인 필요';
     }
     if (slot['operator_available'] == 0) availability = '사용 중지';
     if (usesArduino && slot['name'] != '' && percent is int) {
@@ -681,6 +725,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
         contentPadding: EdgeInsets.zero,
         leading: IngredientJar(
           color: foreground,
+          slotId: slot['id'] as String?,
           ingredientName: slot['name'] as String,
           liquid: slot['kind'] == 'liquid',
           registered: slot['name'] != '',
@@ -766,12 +811,9 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
                     ? null
                     : () => perform(() async {
                         await api!.call(
-                          '/recipes/${recipe['id']}',
-                          method: 'PUT',
-                          body: {
-                            ...recipe,
-                            'favorite': recipe['favorite'] != true,
-                          },
+                          '/recipes/${recipe['id']}/favorite',
+                          method: 'PATCH',
+                          body: {'favorite': recipe['favorite'] != true},
                         );
                       }),
               ),
@@ -816,6 +858,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
                                     child: FittedBox(
                                       child: IngredientJar(
                                         color: slotColor(item['slot']),
+                                        slotId: item['slot'] as String?,
                                         ingredientName: item['name'] as String,
                                         liquid: item['kind'] == 'liquid',
                                         registered: true,
@@ -903,6 +946,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
       children: [
         IngredientJar(
           color: slotColor(item['slot']),
+          slotId: item['slot'] as String?,
           ingredientName: item['name'] as String,
           liquid: item['kind'] == 'liquid',
           registered: true,
@@ -917,10 +961,18 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
               Text(
-                '목표 ${grams(item['grams'])} / $readingLabel ${grams(item['actual'])}',
+                '목표 ${grams(item['grams'])} / $readingLabel '
+                '${grams(!running || item['done'] == true ? item['actual'] : null)}',
               ),
               Text(
-                item['done'] == true
+                item['error'] is String
+                    ? '확인 필요: ${item['error']}'
+                    : item['done'] == true &&
+                          item['actual'] is num &&
+                          item['grams'] is num &&
+                          (item['actual'] as num) > (item['grams'] as num)
+                    ? '완료 · 목표보다 많이 배출되었습니다.'
+                    : item['done'] == true
                     ? '완료'
                     : running
                     ? '진행/대기'
@@ -930,7 +982,9 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
           ),
         ),
         Icon(
-          item['done'] == true
+          item['error'] is String
+              ? Icons.error_outline
+              : item['done'] == true
               ? Icons.check_circle_outline
               : Icons.hourglass_empty,
           size: 20,
@@ -946,9 +1000,24 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
     final readingLabel = real ? '실측' : '모의 계량값';
     final items = (job['items'] as List).cast<Json>();
     final target = items.fold<num>(0, (sum, i) => sum + (i['grams'] as num));
-    final actual = items.every((i) => i['actual'] is num)
+    final actual = items.isNotEmpty && items.every((i) => i['actual'] is num)
         ? items.fold<num>(0, (sum, i) => sum + (i['actual'] as num))
         : null;
+    final live = job['live_g'];
+    final calculatedCumulative = items.fold<num>(0, (sum, item) {
+      if (!real || item['done'] == true) {
+        final measured = item['actual'];
+        return measured is num && measured.isFinite ? sum + measured : sum;
+      }
+      if (item['slot'] == job['current_slot'] && live is num && live.isFinite) {
+        return sum + live;
+      }
+      return sum;
+    });
+    final reportedCumulative = job['cumulative_g'];
+    final cumulative = real && reportedCumulative is num && reportedCumulative.isFinite
+        ? reportedCumulative
+        : calculatedCumulative;
     final (icon, color) = switch (job['status']) {
       'starting' ||
       'running' ||
@@ -967,7 +1036,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
       'checking' => 'ToF 센서로 분말 잔량 확인 중',
       'engaging' => '서보로 결합부 연결 중',
       'disengaging' => '배출 정지 후 결합부 복귀 중',
-      'settling' => '무게 안정 대기 중',
+      'settling' => '3초 이상 무게 안정 대기 중',
       _ => null,
     };
     return panel(
@@ -1006,7 +1075,29 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
             style: TextStyle(color: color, fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 8),
-          Text('목표 ${grams(target)} / $readingLabel ${grams(actual)}'),
+          if (running)
+            Text(
+              '재료 누적 무게 ${grams(cumulative)}',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+          Text(
+            switch (job['status']) {
+              'completed' => '양념장 총 무게 ${grams(actual)} · 목표 ${grams(target)}',
+              _ when job['error_code'] == 'ITEMS_FAILED' =>
+                '양념장 총 무게 ${grams(actual)} · 목표 ${grams(target)}',
+              _ when running => '목표 ${grams(target)}',
+              _ => '목표 ${grams(target)} / $readingLabel ${grams(actual)}',
+            },
+          ),
+          if (!running &&
+              items.any(
+                (item) => item['done'] == true &&
+                    item['error'] == null &&
+                    item['actual'] is num &&
+                    item['grams'] is num &&
+                    (item['actual'] as num) > (item['grams'] as num),
+              ))
+            const Text('목표보다 많이 배출된 재료가 있습니다.'),
           if (job['error'] case final String reason)
             Text(reason, style: TextStyle(color: color)),
           if (job['stop_confirmed'] == false)
@@ -1016,8 +1107,7 @@ class _KitchenState extends State<Kitchen> with WidgetsBindingObserver {
             if (phaseText != null) Text(phaseText),
             if (current.isNotEmpty)
               Text(
-                '현재 계량: ${current.first['name']}'
-                '${job['live_g'] is num ? ' · ${grams(job['live_g'])}' : ''}',
+                '현재 계량: ${current.first['name']}',
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             const SizedBox(height: 8),
@@ -1153,6 +1243,7 @@ class _BlendEditorState extends State<BlendEditor> {
       throw ApiException('이름(1~80자)과 인분(1~20 정수)을 확인하세요.');
     }
     final items = <Json>[];
+    var totalCentigrams = 0;
     for (final s in identities) {
       final text = weights[s['id']]!.text.trim();
       if (text.isEmpty) continue;
@@ -1160,9 +1251,8 @@ class _BlendEditorState extends State<BlendEditor> {
       if (value == null ||
           !value.isFinite ||
           value < 0 ||
-          value > 100 ||
-          (value > 0 && value < .1)) {
-        throw ApiException('${s['id']}: 0.1~100g을 입력하거나 비워 주세요.');
+          value > 100) {
+        throw ApiException('${s['id']}: 0~100g을 입력하거나 비워 주세요.');
       }
       if (value == 0) continue;
       final current = widget.slots.firstWhere((v) => v['id'] == s['id']);
@@ -1170,16 +1260,18 @@ class _BlendEditorState extends State<BlendEditor> {
           s['name'] != current['name']) {
         throw ApiException('슬롯이 바뀐 레시피입니다. 현재 재료로 새 배합을 작성하세요.');
       }
+      final target = max(0.2, double.parse(value.toStringAsFixed(2)));
+      if (value < 0.2) weights[s['id']]!.text = '0.2';
+      totalCentigrams += (target * 100).round();
       items.add({
         'slot': s['id'],
         'name': s['name'],
         'kind': s['kind'],
         'revision': s['revision'],
-        'grams': value,
+        'grams': target,
       });
     }
-    if (items.isEmpty ||
-        items.fold<double>(0, (sum, i) => sum + (i['grams'] as num)) > 300) {
+    if (items.isEmpty || totalCentigrams > 30000) {
       throw ApiException('재료를 하나 이상 선택하고 총 300g 이하로 입력하세요.');
     }
     return {
@@ -1235,25 +1327,36 @@ class _BlendEditorState extends State<BlendEditor> {
       },
     );
     if (!mounted) return;
+    final notice = result['notice'];
+    if (notice is! String) {
+      throw ApiException('AI 제안 응답 형식이 올바르지 않습니다.');
+    }
+    final recipe = parseAiRecipe(result['recipe']);
+    if (recipe == null) {
+      setState(() => aiNotice = '$notice\n기존 입력은 유지됩니다.');
+      return;
+    }
+    final items = (recipe['items'] as List).cast<Json>();
+    final nextIdentities = widget.slots.map(copy).toList();
+    for (final item in items) {
+      final index = nextIdentities.indexWhere((s) => s['id'] == item['slot']);
+      if (index < 0) {
+        throw ApiException('현재 주방에 없는 슬롯이 AI 배합에 포함되어 있습니다.');
+      }
+      nextIdentities[index].addAll(item);
+    }
     setState(() {
-      aiNotice =
-          '${result['notice']}${result['recipe'] == null ? '\n기존 입력은 유지됩니다.' : ''}';
-    });
-    if (result['recipe'] == null) return;
-    final r = result['recipe'] as Json;
-    setState(() {
-      name.text = r['name'];
-      mode = r['mode'] as String;
+      aiNotice = notice;
+      name.text = recipe['name'];
+      mode = recipe['mode'];
       id = null;
       favorite = false;
-      identities = widget.slots.map(copy).toList();
+      identities = nextIdentities;
       for (final c in weights.values) {
         c.clear();
       }
-      for (final i in r['items']) {
-        final index = identities.indexWhere((s) => s['id'] == i['slot']);
-        if (index >= 0) identities[index].addAll(Map<String, dynamic>.from(i));
-        weights[i['slot']]!.text = '${i['grams']}';
+      for (final item in items) {
+        weights[item['slot']]!.text = '${item['grams']}';
       }
     });
   }, generatingAi: true);
@@ -1272,7 +1375,7 @@ class _BlendEditorState extends State<BlendEditor> {
                 style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
               ),
               const Text(
-                '배합 입력 범위는 재료별 0.1~100g, 총 300g 이하입니다.\n실계량은 장치에서 정한 범위를 추가로 확인합니다.',
+                '재료별 0.2~100g, 총 300g 이하입니다. 0g은 미사용이며 0g 초과 0.2g 미만은 0.2g으로 조정됩니다.\n실계량은 장치에서 정한 범위를 추가로 확인합니다.',
               ),
               const SizedBox(height: 20),
               TextField(
@@ -1353,6 +1456,7 @@ class _BlendEditorState extends State<BlendEditor> {
                     children: [
                       IngredientJar(
                         color: slotColor(s['id']),
+                        slotId: s['id'] as String?,
                         ingredientName: s['name'] as String?,
                         liquid: s['kind'] == 'liquid',
                         registered: s['name'] != '',

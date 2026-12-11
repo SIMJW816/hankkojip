@@ -1,4 +1,5 @@
 #include <ArduinoJson.h>
+#include <Wire.h>
 #if !defined(ARDUINO_AVR_MEGA2560)
 #error "Select Arduino Mega or Mega 2560."
 #endif
@@ -11,6 +12,8 @@
 
 constexpr size_t SLOT_COUNT = 6;
 constexpr size_t POWDER_COUNT = 4;
+constexpr double MIN_TARGET_G = 0.2;
+constexpr uint8_t MAX_SLOT_RETRIES = 1;  // 무배출·시간 초과 후 재료별 추가 시도 횟수
 using Board::elapsed;
 auto &deviceSerial = Serial;
 // USB Serial, Flask v1 command frame.
@@ -31,6 +34,7 @@ struct Item {
   double actualG;
   bool measured;
   bool done;
+  const __FlashStringHelper *error;
 };
 
 struct Job {
@@ -41,9 +45,14 @@ struct Job {
   uint8_t count = 0;
   uint8_t index = 0;
   double tare = 0;
-  double baseline = 0;
+  long tareRaw = 0;
+  long baselineRaw = 0;
+  double liveWeight = 0;
   double flowReference = 0;
+  uint8_t retries = 0;
+  bool retryableError = false;
   unsigned long phaseAt = 0;
+  unsigned long slotAt = 0;
   unsigned long flowAt = 0;
 };
 
@@ -59,13 +68,15 @@ struct ManualTest {
 };
 ManualTest manual;
 bool hardwareReady = false;
-bool scaleWired = false, configured = false;
+bool configured = false;
 bool outputsInitialized = false;
 bool outputFault = false;
-bool haveRaw = false, haveStableRange = false;
+bool haveRaw = false, haveStableRange = false, haveReadyStableRange = false;
 long rawReading = 0;
-double grossG = 0, stableReference = 0;
-unsigned long sampledAt = 0, stableAt = 0, heartbeatAt = 0;
+double grossG = 0, stableReference = 0, readyStableReference = 0;
+long stableSamples[3] = {}, dispensingSamples[3] = {};
+uint8_t stableSampleCount = 0, dispensingSampleCount = 0;
+unsigned long sampledAt = 0, stableAt = 0, readyStableAt = 0, heartbeatAt = 0;
 char session[33] = "";
 uint32_t lastSequence = 0, lastStatusSequence = 0, pendingStatus = 0;
 unsigned long lastStatusAt = 0;
@@ -125,7 +136,9 @@ bool positive(double value) {
 
 bool hardwarePinsValid() {
   bool used[NUM_DIGITAL_PINS] = {};
-  if (Board::ENABLE_SCALE && (!claimPin(Board::HX_DOUT, used) || !claimOutput(Board::HX_SCK, used))) return false;
+  const int scaleDataPin = Board::USE_KIT0176 ? SDA : Board::HX_DOUT;
+  const int scaleClockPin = Board::USE_KIT0176 ? SCL : Board::HX_SCK;
+  if (!claimPin(scaleDataPin, used) || !claimOutput(scaleClockPin, used)) return false;
   for (const auto &pins : Board::POWDER_PINS) {
     for (int pin : pins) if (!claimOutput(pin, used)) return false;
   }
@@ -137,27 +150,29 @@ bool hardwarePinsValid() {
 
 bool liquidValid(size_t idx) {
   const auto &cfg = Board::LIQUIDS[idx - POWDER_COUNT];
+  const bool analogPin = cfg.levelPin >= A0 && cfg.levelPin <= A15;
+  if (cfg.levelInput == Board::LevelInput::AnalogRaw) return analogPin;
   if (cfg.levelInput == Board::LevelInput::Analog) {
-    return cfg.levelPin >= A0 && cfg.levelPin <= A15 && cfg.emptyRaw <= 1023 && cfg.fullRaw <= 1023
+    return analogPin && cfg.emptyRaw <= 1023 && cfg.fullRaw <= 1023
         && cfg.emptyRaw != cfg.fullRaw && cfg.minPercent > 0 && cfg.minPercent <= 100;
   }
   return true;
 }
 
 bool configurationValid() {
-  if (!Board::ENABLE_DISPENSING || !scaleWired || !outputsInitialized || !positive(fabs(Board::COUNTS_PER_G))
-      || !positive(Board::CUP_MIN_G) || !positive(Board::CUP_MAX_G)
-      || Board::CUP_MAX_G < Board::CUP_MIN_G || !positive(Board::MAX_TOTAL_G)
-      || !positive(Board::MAX_GROSS_G) || Board::MAX_GROSS_G < Board::CUP_MAX_G + Board::MAX_TOTAL_G
-      || !positive(Board::STABLE_BAND_G) || !Board::STABLE_MS || !Board::SCALE_TIMEOUT_MS
+  if (!outputsInitialized || !positive(fabs(Board::COUNTS_PER_G))
+      || Board::EMPTY_PLATFORM_RAW <= -0x800000L || Board::EMPTY_PLATFORM_RAW >= 0x7fffffL
+      || !positive(Board::MAX_TOTAL_G) || !positive(Board::MAX_GROSS_G)
+      || Board::MAX_GROSS_G < Board::MAX_TOTAL_G
+      || !positive(Board::READY_STABLE_BAND_G) || !positive(Board::STABLE_BAND_G)
+      || !Board::STABLE_MS || !Board::SCALE_TIMEOUT_MS
       || Board::SETTLE_TIMEOUT_MS <= Board::STABLE_MS || !Board::WATCHDOG_MS) return false;
   size_t count = 0;
   for (size_t idx = 0; idx < SLOT_COUNT; ++idx) {
     const auto &slot = Board::slot(idx);
     if (!slot.installed) continue;
-    if (!positive(slot.minG) || !positive(slot.maxG) || slot.minG > slot.maxG
-        || slot.maxG > Board::MAX_TOTAL_G || !isfinite(slot.cutoffG)
-        || slot.cutoffG < 0 || slot.cutoffG >= slot.minG || !positive(slot.toleranceG)
+    if (!positive(slot.minG) || slot.minG < MIN_TARGET_G || !positive(slot.maxG) || slot.minG > slot.maxG
+        || slot.maxG > Board::MAX_TOTAL_G
         || !positive(slot.flowIncreaseG) || !slot.noFlowMs || slot.noFlowMs > slot.maxOnMs) return false;
     if (idx < POWDER_COUNT) {
       if (!Board::POWDERS[idx].intervalUs) return false;
@@ -169,8 +184,10 @@ bool configurationValid() {
   return count > 0;
 }
 
-bool liquidPresent(size_t slot, unsigned long now) {
-  return MaterialSensors::liquid(slot - POWDER_COUNT, now).present;
+bool liquidAllowsDispensing(size_t slot, unsigned long now) {
+  const auto index = slot - POWDER_COUNT;
+  return Board::LIQUIDS[index].levelInput == Board::LevelInput::AnalogRaw
+      || MaterialSensors::liquid(index, now).present;
 }
 
 bool setPump(size_t slot, bool on) {
@@ -187,8 +204,111 @@ bool allOff() {
   return safe;
 }
 
+double grossWeight(long raw) {
+  return static_cast<double>(raw - Board::EMPTY_PLATFORM_RAW) / Board::COUNTS_PER_G;
+}
+
+double weightDifference(long raw, long baseline) {
+  // Mega의 double은 단정밀도이므로 컵 무게를 빼기 전에 원시값 차이를 구합니다.
+  return static_cast<double>(raw - baseline) / Board::COUNTS_PER_G;
+}
+
+void recordScaleSample(uint32_t bits, unsigned long now) {
+  if (bits == 0x800000 || bits == 0x7fffff) {
+    haveRaw = haveStableRange = haveReadyStableRange = false;
+    return;
+  }
+  rawReading = static_cast<long>(bits) - ((bits & 0x800000) ? 0x1000000L : 0);
+  if (!haveRaw || elapsed(now, sampledAt, Board::SCALE_TIMEOUT_MS)) {
+    haveStableRange = haveReadyStableRange = false;
+    dispensingSampleCount = 0;
+  }
+  haveRaw = true;
+  sampledAt = now;
+  if (!configured) return;
+  grossG = grossWeight(rawReading);
+  if (!isfinite(grossG)) {
+    haveRaw = haveStableRange = haveReadyStableRange = false;
+  } else {
+    // 안정 구간 판정과 별개로 배출 중 연속 수신값을 보관합니다.
+    if (dispensingSampleCount < 3) dispensingSamples[dispensingSampleCount++] = rawReading;
+    else {
+      dispensingSamples[0] = dispensingSamples[1];
+      dispensingSamples[1] = dispensingSamples[2];
+      dispensingSamples[2] = rawReading;
+    }
+    if (!haveStableRange || fabs(grossG - stableReference) > Board::STABLE_BAND_G) {
+      stableReference = grossG;
+      stableAt = now;
+      haveStableRange = true;
+      stableSampleCount = 0;
+    }
+    if (stableSampleCount < 3) stableSamples[stableSampleCount++] = rawReading;
+    else {
+      stableSamples[0] = stableSamples[1];
+      stableSamples[1] = stableSamples[2];
+      stableSamples[2] = rawReading;
+    }
+    if (!haveReadyStableRange || fabs(grossG - readyStableReference) > Board::READY_STABLE_BAND_G) {
+      readyStableReference = grossG;
+      readyStableAt = now;
+      haveReadyStableRange = true;
+    }
+  }
+}
+
+void sampleKit0176(unsigned long now) {
+  static bool initialized = false;
+  static bool awaitingReply = false;
+  static unsigned long lastTransferAt = 0;
+  // 레지스터 요청과 읽기 사이에 DFRobot 라이브러리와 같은 간격을 둡니다.
+  if (!elapsed(now, lastTransferAt, 22)) return;
+  Wire.clearWireTimeoutFlag();
+
+  if (awaitingReply) {
+    awaitingReply = false;
+    constexpr uint8_t responseSize = 4;
+    const uint8_t received = Wire.requestFrom(Board::KIT0176_ADDRESS, responseSize);
+    lastTransferAt = millis();
+    if (received != responseSize || Wire.getWireTimeoutFlag()) {
+      initialized = false;
+      haveRaw = haveStableRange = haveReadyStableRange = false;
+      return;
+    }
+    const int marker = Wire.read();
+    uint32_t bits = 0;
+    for (uint8_t byte = 1; byte < responseSize; ++byte) {
+      bits = (bits << 8) | static_cast<uint8_t>(Wire.read());
+    }
+    if (marker == 0x12) recordScaleSample(bits, now);
+    return;
+  }
+
+  Wire.beginTransmission(Board::KIT0176_ADDRESS);
+  if (initialized) {
+    Wire.write(0x66);  // 24비트 원시값 요청
+  } else {
+    Wire.write(0x70);  // 모듈 초기화
+    Wire.write(0x65);  // 레지스터 상태 초기화
+  }
+  const uint8_t result = Wire.endTransmission();
+  lastTransferAt = millis();
+  if (result != 0 || Wire.getWireTimeoutFlag()) {
+    initialized = false;
+    haveRaw = haveStableRange = haveReadyStableRange = false;
+    return;
+  }
+  awaitingReply = initialized;
+  initialized = true;
+}
+
 void sampleScale(unsigned long now) {
-  if (!scaleWired || digitalRead(Board::HX_DOUT) != LOW) return;
+  if (!hardwareReady) return;
+  if (Board::USE_KIT0176) {
+    sampleKit0176(now);
+    return;
+  }
+  if (digitalRead(Board::HX_DOUT) != LOW) return;
   uint32_t bits = 0;
   // HX711: 24비트와 A채널 gain=128 선택 펄스. DOUT을 기다리는 반복문은 두지 않습니다.
   // SCK가 낮을 때 UART 인터럽트를 허용합니다.
@@ -207,24 +327,8 @@ void sampleScale(unsigned long now) {
   digitalWrite(Board::HX_SCK, LOW);
   interrupts();
   delayMicroseconds(1);
-  const bool released = digitalRead(Board::HX_DOUT) == HIGH;
-  if (!released || bits == 0x800000 || bits == 0x7fffff) {
-    haveRaw = haveStableRange = false;
-    return;
-  }
-  rawReading = static_cast<long>(bits) - ((bits & 0x800000) ? 0x1000000L : 0);
-  if (!haveRaw || elapsed(now, sampledAt, Board::SCALE_TIMEOUT_MS)) haveStableRange = false;
-  haveRaw = true;
-  sampledAt = now;
-  if (!configured) return;
-  grossG = (static_cast<double>(rawReading) - Board::EMPTY_PLATFORM_RAW) / Board::COUNTS_PER_G;
-  if (!isfinite(grossG)) {
-    haveRaw = haveStableRange = false;
-  } else if (!haveStableRange || fabs(grossG - stableReference) > Board::STABLE_BAND_G) {
-    stableReference = grossG;
-    stableAt = now;
-    haveStableRange = true;
-  }
+  if (digitalRead(Board::HX_DOUT) == HIGH) recordScaleSample(bits, now);
+  else haveRaw = haveStableRange = haveReadyStableRange = false;
 }
 
 bool scaleFresh(unsigned long now) {
@@ -232,15 +336,24 @@ bool scaleFresh(unsigned long now) {
 }
 
 bool stable() {
-  return haveStableRange && elapsed(sampledAt, stableAt, Board::STABLE_MS);
+  return haveStableRange && stableSampleCount == 3 && elapsed(sampledAt, stableAt, Board::STABLE_MS);
 }
 
-bool emptyCup() {
-  return grossG >= Board::CUP_MIN_G && grossG <= Board::CUP_MAX_G;
+long medianRaw(const long samples[3]) {
+  const long lower = min(samples[0], samples[1]);
+  const long upper = max(samples[0], samples[1]);
+  return max(lower, min(upper, samples[2]));
+}
+
+long stableRaw() {
+  // 영점과 정지 후 실측에는 최근 안정 구간의 세 수신값 중 중앙값을 사용합니다.
+  return medianRaw(stableSamples);
 }
 
 bool ready(unsigned long now) {
-  return configured && !outputFault && !active() && !manualActive() && scaleFresh(now) && stable() && emptyCup();
+  return configured && !outputFault && !active() && !manualActive() && scaleFresh(now)
+      && haveReadyStableRange && elapsed(sampledAt, readyStableAt, Board::STABLE_MS)
+      && grossG <= Board::MAX_GROSS_G;
 }
 
 void setPhase(Phase phase, unsigned long now) {
@@ -249,61 +362,94 @@ void setPhase(Phase phase, unsigned long now) {
 }
 
 void finish(Phase phase, const __FlashStringHelper *error = nullptr) {
+  const Phase previousPhase = job.phase;
   if (!allOff()) {
     outputFault = true;
     phase = Phase::Error;
     error = F("OUTPUT");
   }
+  if (job.index < job.count && !job.items[job.index].measured
+      && (previousPhase == Phase::Dispensing || previousPhase == Phase::Stopping)
+      && scaleFresh(millis()) && weightDifference(rawReading, job.baselineRaw) >= -Board::STABLE_BAND_G) {
+    job.items[job.index].actualG = job.liveWeight;
+    job.items[job.index].measured = true;
+  }
   job.phase = phase;
   job.error = error;
 }
 
-double itemWeight() {
-  return max(0.0, grossG - job.baseline);
+void settleItem(unsigned long now, const __FlashStringHelper *error = nullptr, bool retryable = false) {
+  if (!allOff()) {
+    outputFault = true;
+    finish(Phase::Error, F("OUTPUT"));
+    return;
+  }
+  job.items[job.index].error = error;
+  job.retryableError = retryable;
+  setPhase(Phase::Settling, now);
+  haveStableRange = false;
 }
 
-void beginSlot(unsigned long now) {
+void startSlotOutput(unsigned long now, bool resuming) {
   const auto slot = job.items[job.index].slot;
-  job.baseline = job.flowReference = grossG;
-  job.flowAt = now;
   if (slot < POWDER_COUNT) {
     PowderMotion::startDispensing();
-  } else if (!liquidPresent(slot, now)) {
-    finish(Phase::Error, F("MATERIAL"));
+  } else if (!liquidAllowsDispensing(slot, now)) {
+    settleItem(now, F("MATERIAL"));
     return;
   } else if (!setPump(slot, true)) {
+    if (resuming) {
+      job.items[job.index].actualG = job.liveWeight;
+      job.items[job.index].measured = true;
+    }
     finish(Phase::Error, F("OUTPUT"));
     return;
   }
   setPhase(Phase::Dispensing, now);
 }
 
+bool retrySlot(unsigned long now, long settledRaw) {
+  if (job.retries >= MAX_SLOT_RETRIES) return false;
+  ++job.retries;
+  job.items[job.index].error = nullptr;
+  job.retryableError = false;
+  job.flowReference = grossWeight(settledRaw);
+  // 재료의 기준 중량은 유지하고 새 시도의 시간 제한만 시작합니다.
+  job.slotAt = job.flowAt = now;
+  startSlotOutput(now, true);
+  return true;
+}
+
+void beginSlot(unsigned long now, long baselineRaw) {
+  job.baselineRaw = baselineRaw;
+  job.liveWeight = 0;
+  job.flowReference = grossWeight(baselineRaw);
+  job.retries = 0;
+  job.retryableError = false;
+  job.slotAt = job.flowAt = now;
+  startSlotOutput(now, false);
+}
+
 void updateDispensing(const Item &item, unsigned long now) {
   const auto &cfg = Board::slot(item.slot);
   const bool powder = item.slot < POWDER_COUNT;
-  if (itemWeight() >= item.targetG - cfg.cutoffG) {
-    if (!allOff()) {
-      outputFault = true;
-      finish(Phase::Error, F("OUTPUT"));
-      return;
-    }
-    setPhase(Phase::Settling, now);
-    haveStableRange = false;
+  if (job.liveWeight >= item.targetG) {
+    settleItem(now);
     return;
   }
-  if (!powder && !liquidPresent(item.slot, now)) {
-    finish(Phase::Error, F("MATERIAL"));
+  if (!powder && !liquidAllowsDispensing(item.slot, now)) {
+    settleItem(now, F("MATERIAL"));
     return;
   }
-  if (elapsed(now, job.phaseAt, cfg.maxOnMs)) {
-    finish(Phase::Error, F("DISPENSE_TIMEOUT"));
+  if (elapsed(now, job.slotAt, cfg.maxOnMs)) {
+    settleItem(now, F("DISPENSE_TIMEOUT"), true);
     return;
   }
   if (grossG - job.flowReference >= cfg.flowIncreaseG) {
     job.flowReference = grossG;
     job.flowAt = now;
   } else if (elapsed(now, job.flowAt, cfg.noFlowMs)) {
-    finish(Phase::Error, F("NO_FLOW"));
+    settleItem(now, F("NO_FLOW"), true);
     return;
   }
   if (powder && !PowderMotion::dispenseStep(item.slot)) finish(Phase::Error, F("OUTPUT"));
@@ -320,41 +466,68 @@ void updateJob(unsigned long now) {
     return;
   }
   const bool taring = job.phase == Phase::Taring;
-  if (grossG < Board::CUP_MIN_G || (taring && !emptyCup())
-      || (!taring && grossG < job.baseline - Board::STABLE_BAND_G)) {
-    finish(Phase::Error, F("CUP"));
-    return;
-  }
-  if (grossG > Board::MAX_GROSS_G || (!taring && grossG - job.tare > Board::MAX_TOTAL_G)) {
+  if (grossG > Board::MAX_GROSS_G || (!taring && weightDifference(rawReading, job.tareRaw) > Board::MAX_TOTAL_G)) {
     finish(Phase::Error, F("OVERWEIGHT"));
     return;
   }
 
   Item &item = job.items[job.index];
+  if (!taring && dispensingSampleCount == 3) {
+    const double current = weightDifference(medianRaw(dispensingSamples), job.baselineRaw);
+    job.liveWeight = max(job.liveWeight, current);
+  }
   if (job.phase == Phase::Dispensing) {
     updateDispensing(item, now);
     return;
   }
+  // 목표 도달 후에만 3초 대기합니다. 오류 시에는 안정 중량을 확인해 재시도합니다.
+  const unsigned long settleDelay = job.phase == Phase::Settling && !item.error ? Board::STEP_SETTLE_MS : 0;
+  if (!elapsed(now, job.phaseAt, settleDelay)) return;
   if (!stable()) {
-    if (elapsed(now, job.phaseAt, Board::SETTLE_TIMEOUT_MS)) finish(Phase::Error, F("UNSTABLE"));
+    if (elapsed(now, job.phaseAt, settleDelay + Board::SETTLE_TIMEOUT_MS)) finish(Phase::Error, F("UNSTABLE"));
     return;
   }
   if (taring) {
-    job.tare = grossG;
-    beginSlot(now);
+    job.tareRaw = stableRaw();
+    job.tare = grossWeight(job.tareRaw);
+    beginSlot(now, job.tareRaw);
     return;
   }
 
-  item.measured = true;
-  item.actualG = itemWeight();
+  const long settledRaw = stableRaw();
+  const double settledWeight = grossWeight(settledRaw);
+  item.actualG = job.liveWeight;
   if (job.phase == Phase::Stopping) {
+    item.measured = true;
     finish(Phase::Stopped);
-  } else if (fabs(item.actualG - item.targetG) > Board::slot(item.slot).toleranceG) {
-    finish(Phase::Error, F("OUT_OF_TOLERANCE"));
   } else {
+    if (!item.error && item.actualG < item.targetG) {
+      const auto &cfg = Board::slot(item.slot);
+      if (elapsed(now, job.slotAt, cfg.maxOnMs)) {
+        item.error = F("DISPENSE_TIMEOUT");
+        job.retryableError = true;
+      } else {
+        if (settledWeight - job.flowReference >= cfg.flowIncreaseG) {
+          job.flowReference = settledWeight;
+          job.flowAt = now;
+        } else {
+          job.flowAt += now - job.phaseAt;
+        }
+        if (elapsed(now, job.flowAt, cfg.noFlowMs)) {
+          item.error = F("NO_FLOW");
+          job.retryableError = true;
+        } else {
+          startSlotOutput(now, true);
+          return;
+        }
+      }
+    }
+    if (item.error && job.retryableError && item.actualG < item.targetG && retrySlot(now, settledRaw)) return;
+    item.measured = true;
     item.done = true;
-    if (++job.index == job.count) finish(Phase::Completed);
-    else beginSlot(now);
+    if (item.error) finish(Phase::Error, F("ITEMS_FAILED"));
+    else if (++job.index == job.count) finish(Phase::Completed);
+    else beginSlot(now, settledRaw);
   }
 }
 
@@ -426,6 +599,8 @@ void startJob(const char *id, JsonArrayConst entries, bool recentStatus, unsigne
   if (active() || manualActive() || !strcmp(id, job.id) || !strcmp(id, manual.id)) return;
   strcpy(job.id, id);
   job.count = job.index = 0;
+  job.tare = 0;
+  job.tareRaw = 0;
   job.phase = Phase::Idle;
   job.error = nullptr;
   if (!recentStatus || !ready(now)) {
@@ -442,26 +617,28 @@ void startJob(const char *id, JsonArrayConst entries, bool recentStatus, unsigne
   for (JsonVariantConst entry : entries) {
     const int index = slotIndex(entry[F("slot")].as<const char *>());
     const auto targetValue = entry[F("target_g")];
-    const double target = targetValue.as<double>();
+    double target = targetValue.as<double>();
     if (index < 0 || (seen & (1U << index)) || !targetValue.is<double>()
-        || !positive(target)) {
+        || !isfinite(target) || target < 0) {
       finish(Phase::Error, F("BAD_PLAN"));
       return;
     }
+    seen |= 1U << index;
+    if (target == 0) continue;
+    target = max(MIN_TARGET_G, target);
     const auto &limits = Board::slot(index);
     if (!limits.installed || target < limits.minG || target > limits.maxG) {
       finish(Phase::Error, F("BAD_PLAN"));
       return;
     }
-    if (index >= static_cast<int>(POWDER_COUNT) && !liquidPresent(index, now)) {
+    if (index >= static_cast<int>(POWDER_COUNT) && !liquidAllowsDispensing(index, now)) {
       finish(Phase::Error, F("MATERIAL"));
       return;
     }
-    job.items[count++] = {static_cast<uint8_t>(index), target, 0, false, false};
+    job.items[count++] = {static_cast<uint8_t>(index), target, 0, false, false, nullptr};
     total += target;
-    seen |= 1U << index;
   }
-  if (total > Board::MAX_TOTAL_G) {
+  if (!count || total > Board::MAX_TOTAL_G) {
     finish(Phase::Error, F("BAD_PLAN"));
     return;
   }
@@ -549,12 +726,11 @@ void statusReply(uint32_t sequence, unsigned long now) {
   const auto phase = phaseName();
   const bool busy = active(), isReady = ready(now), fresh = scaleFresh(now);
   const bool safe = !busy && manualSnapshot.phase != ManualPhase::Running && !outputFault;
-  const bool rawAvailable = haveRaw;
   const long raw = rawReading;
   const bool reportSlot = busy && snapshot.phase != Phase::Taring;
-  const double currentWeight = reportSlot && fresh ? itemWeight() : 0;
+  const double currentWeight = reportSlot && fresh ? snapshot.liveWeight : 0;
   const auto error = outputFault ? F("OUTPUT") : !configured ? F("CONFIG") :
-      !fresh ? F("SCALE") : !busy && !emptyCup() ? F("CUP") : nullptr;
+      !fresh ? F("SCALE") : !busy && grossG > Board::MAX_GROSS_G ? F("OVERWEIGHT") : nullptr;
   MaterialSensors::Reading levels[SLOT_COUNT - POWDER_COUNT];
   if (configured) {
     for (size_t i = POWDER_COUNT; i < SLOT_COUNT; ++i) {
@@ -573,7 +749,7 @@ void statusReply(uint32_t sequence, unsigned long now) {
   out.print(F(",\"safe\":"));
   printBool(out, safe);
   out.print(F(",\"raw\":"));
-  if (rawAvailable) out.print(raw);
+  if (fresh) out.print(raw);
   else out.print(F("null"));
   // Raw level values are available for calibration even when CONFIG blocks jobs.
   out.print(F(",\"level_raw\":["));
@@ -599,7 +775,7 @@ void statusReply(uint32_t sequence, unsigned long now) {
       printWeight(out, cfg.minG);
       out.print(F(",\"max_g\":"));
       printWeight(out, cfg.maxG);
-      if (i < POWDER_COUNT) {
+      if (i < POWDER_COUNT || Board::LIQUIDS[i - POWDER_COUNT].levelInput == Board::LevelInput::AnalogRaw) {
         out.print(F(",\"present\":null,\"has_level_sensor\":false"));
       } else {
         const auto &level = levels[i - POWDER_COUNT];
@@ -646,6 +822,10 @@ void statusReply(uint32_t sequence, unsigned long now) {
     out.quoted(snapshot.id);
     out.print(F(",\"phase\":"));
     out.quoted(phase);
+    if (snapshot.tare > 0) {
+      out.print(F(",\"tare_g\":"));
+      printWeight(out, snapshot.tare);
+    }
     if (snapshot.error) {
       out.print(F(",\"error_code\":"));
       out.quoted(snapshot.error);
@@ -671,6 +851,10 @@ void statusReply(uint32_t sequence, unsigned long now) {
       else out.print(F("null"));
       out.print(F(",\"done\":"));
       printBool(out, item.done);
+      if (item.error) {
+        out.print(F(",\"error_code\":"));
+        out.quoted(item.error);
+      }
       out.write('}');
     }
     out.print(F("]}}\n"));
@@ -785,7 +969,6 @@ __attribute__((noinline))
 #endif
 void setup() {
   hardwareReady = hardwarePinsValid();
-  scaleWired = hardwareReady && Board::ENABLE_SCALE;
   if (hardwareReady) {
     // Configure all actuator outputs OFF even with calibration incomplete.
     outputsInitialized = PowderMotion::begin();
@@ -793,9 +976,11 @@ void setup() {
       pinMode(cfg.levelPin, cfg.levelInput == Board::LevelInput::DigitalPullup ? INPUT_PULLUP : INPUT);
       if (!Board::configureOutput(cfg.pumpPin, !cfg.pumpOnHigh)) outputsInitialized = false;
     }
-    if (scaleWired) {
-      pinMode(Board::HX_SCK, OUTPUT);
-      digitalWrite(Board::HX_SCK, LOW);
+    if (Board::USE_KIT0176) {
+      Wire.begin();
+      Wire.setWireTimeout(25000, true);
+    } else {
+      Board::configureOutput(Board::HX_SCK, false);
       pinMode(Board::HX_DOUT, INPUT_PULLUP);
     }
   }

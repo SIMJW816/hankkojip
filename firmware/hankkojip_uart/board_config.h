@@ -16,6 +16,7 @@ constexpr double MAX_TOTAL_G = 0;
 constexpr double MAX_GROSS_G = 0;   // 빈 컵과 투입물의 합계 기준
 constexpr double STABLE_BAND_G = 0;
 constexpr unsigned long STABLE_MS = 0;
+constexpr unsigned long STEP_SETTLE_MS = 3000;  // 재료 배출 후 다음 재료까지 기다리는 시간
 constexpr unsigned long SCALE_TIMEOUT_MS = 0;
 constexpr unsigned long SETTLE_TIMEOUT_MS = 0;
 constexpr unsigned long WATCHDOG_MS = 0;
@@ -76,10 +77,11 @@ constexpr Liquid LIQUIDS[] = {
 struct Slot {
   bool installed;
   double minG, maxG;
-  double cutoffG;                // 잔류 낙하·액적을 반영하여 목표보다 먼저 멈추는 양
-  double toleranceG;
+  double cutoffG;                // 기존 설정 호환용. 목표 중량 판정에는 사용하지 않음
+  double toleranceG;             // 기존 설정 호환용. 목표 중량 판정에는 사용하지 않음
   double flowIncreaseG;          // noFlowMs 동안 정상 배출에 필요한 최소 무게 증가량
-  unsigned long noFlowMs, maxOnMs;
+  unsigned long noFlowMs;        // 배출 중 무게 증가가 없는 최대 시간
+  unsigned long maxOnMs;         // 재료별 최대 경과 시간(중간 대기 포함)
 };
 
 // 배열 순서는 P1, P2, P3, P4, L1, L2입니다. 재료 이름은 서버에서 관리합니다.

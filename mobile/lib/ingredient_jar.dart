@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// 재료명이 바뀌어도 슬롯별 뚜껑 색상을 유지합니다.
+/// 재료를 표시하는 슬롯별 강조 색상입니다.
 Color slotColor(Object? slot) => switch (slot) {
   'P1' => const Color(0xff895017),
   'P2' => const Color(0xff3d682b),
@@ -16,18 +16,27 @@ class IngredientJar extends StatelessWidget {
   const IngredientJar({
     super.key,
     required this.color,
+    this.slotId,
     this.ingredientName,
     required this.liquid,
     required this.registered,
   });
 
   final Color color;
+  final String? slotId;
   final String? ingredientName;
   final bool liquid;
   final bool registered;
 
   @override
   Widget build(BuildContext context) {
+    final lidColor = switch (slotId) {
+      'P1' => const Color(0xffdb4945),
+      'P2' => const Color(0xfff4c542),
+      'P3' => const Color(0xffee84af),
+      'P4' => const Color(0xff4270dc),
+      _ => color,
+    };
     final isSoySauce = ingredientName?.trim() == '간장';
     final contentsColor = isSoySauce ? const Color(0xff825137) : color;
     final bodyWidth = liquid ? 30.0 : 42.0;
@@ -80,7 +89,7 @@ class IngredientJar extends StatelessWidget {
               height: liquid ? 12 : 10,
               child: Container(
                 decoration: BoxDecoration(
-                  color: color,
+                  color: lidColor,
                   borderRadius: BorderRadius.circular(3),
                   border: Border.all(
                     color: Colors.black.withValues(alpha: 0.12),

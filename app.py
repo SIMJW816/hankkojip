@@ -14,13 +14,16 @@ from pathlib import Path
 from flask import Flask, jsonify, request
 from dotenv import dotenv_values
 from ai_service import AIError, generate_chat, generate_suggestion
-from uart_device import DEVICE_PHASES, STATUS_MAX_AGE, UartLink, error_message
+from uart_device import DEVICE_PHASES, MAX_MANUAL_MS, SLOT_IDS, STATUS_MAX_AGE, UartLink, error_message
 
 ROOT = Path(__file__).parent
-DEFAULTS = [('P1', '소금', 'powder'), ('P2', '후추', 'powder'),
-            ('P3', '설탕', 'powder'), ('P4', '고춧가루', 'powder'),
+DEFAULTS = [('P1', '설탕', 'powder'), ('P2', '후추', 'powder'),
+            ('P3', '소금', 'powder'), ('P4', '고춧가루', 'powder'),
             ('L1', '간장', 'liquid'), ('L2', '식초', 'liquid')]
-OPEN_JOBS = ('starting', 'running', 'stopping', 'unconfirmed')
+OPEN_JOBS = ('starting', 'running', 'stopping', 'unconfirmed', 'awaiting_next')
+MIN_DISPENSE_G = 0.2
+DEMO_DISPENSE_SECONDS = 2.5
+STEP_SETTLE_SECONDS = 3.0
 
 
 class ValidationError(Exception):
@@ -34,9 +37,10 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
     if mode not in ('demo', 'uart'):
         raise ValueError('DEVICE_MODE는 demo 또는 uart여야 합니다.')
     uart_mode = mode == 'uart'
-    token = settings.get('UART_CONTROL_TOKEN') or ''
-    if uart_mode and not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', token):
-        raise ValueError('UART_CONTROL_TOKEN에 영문·숫자·밑줄·하이픈 32~128자의 키를 설정하세요.')
+    # 기존 시간 구동 API를 쓰는 경우에만 토큰을 사용합니다.
+    timed_token = settings.get('UART_CONTROL_TOKEN') or ''
+    if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', timed_token):
+        timed_token = ''
     port = settings.get('UART_PORT') or '/dev/ttyACM0'
     baud = int(settings.get('UART_BAUD') or '115200') if uart_mode else None
     if uart_mode and baud <= 0:
@@ -94,18 +98,21 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                 present = info['present'] if info else None
                 deferred = info['check_at_center'] if info else False
                 sensor = info['has_level_sensor'] if info else None
+                # 장치 보고가 없어도 등록 재료로 배합을 준비할 수 있습니다.
+                # 실계량을 시작할 때는 연결 및 슬롯의 실제 상태를 별도로 확인합니다.
+                usable = info is None or present is True or deferred or sensor is False
                 row.update(operator_available=row['available'], material_present=present,
                            check_at_center=deferred, has_level_sensor=sensor,
-                           available=int(bool(row['available']) and (present is True or deferred or sensor is False)))
+                           available=int(bool(row['available']) and usable))
                 if inventory:
                     row['remaining_pct'] = info['remaining_pct'] if info else None
                     raw = report.get('level_raw') if report else None
                     row['sensor_raw'] = raw[int(row['id'][1]) - 1] if raw and row['id'] in ('L1', 'L2') else None
         return sorted(rows, key=lambda row: order.index(row['id']))
 
-    def control_allowed():
-        return not uart_mode or secrets.compare_digest(
-            request.headers.get('X-UART-Control-Token', '').encode('utf-8'), token.encode('ascii'))
+    def timed_control_allowed():
+        return bool(timed_token) and secrets.compare_digest(
+            request.headers.get('X-UART-Control-Token', '').encode('utf-8'), timed_token.encode('ascii'))
 
     def number(value, label, low, high):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -125,7 +132,7 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
             raise ValidationError('JSON 객체를 보내 주세요.')
         return body
 
-    def validate_recipe(body, db, manufacturing=False):
+    def validate_recipe(body, slot_rows, *, manufacturing=False):
         name = text(body.get('name'), '레시피 이름')
         servings = number(body.get('servings'), '인분', 1, 20)
         if int(servings) != servings:
@@ -136,7 +143,7 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
         items = body.get('items')
         if not isinstance(items, list) or not 1 <= len(items) <= 6:
             raise ValidationError('재료를 1~6개 선택해 주세요.')
-        registered = {s['id']: s for s in slots(db)}
+        registered = {s['id']: s for s in slot_rows}
         clean, seen = [], set()
         for item in items:
             if not isinstance(item, dict):
@@ -145,14 +152,21 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
             if not isinstance(slot_id, str) or slot_id not in registered or slot_id in seen:
                 raise ValidationError('미등록 슬롯 또는 중복 재료가 있습니다.')
             seen.add(slot_id)
+            grams = number(item.get('grams'), '재료 중량(g)', 0, 100)
+            if grams == 0:
+                continue
             slot = registered[slot_id]
-            if not slot['name'] or item.get('name') != slot['name'] or item.get('revision') != slot['revision'] or item.get('kind') != slot['kind']:
+            revision = item.get('revision')
+            if (not slot['name'] or item.get('name') != slot['name'] or type(revision) is not int
+                    or revision != slot['revision'] or item.get('kind') != slot['kind']):
                 raise ValidationError('슬롯 정보가 변경되었습니다. 현재 재료로 배합을 다시 작성해 주세요.')
-            grams = number(item.get('grams'), '재료 중량(g)', 0.1, 100)
             if manufacturing and not slot['available']:
                 raise ValidationError(f'{slot["name"]}: 재료가 부족합니다.')
-            clean.append(dict(slot=slot_id, name=slot['name'], kind=slot['kind'], revision=slot['revision'], grams=round(grams, 2)))
-        if sum(i['grams'] for i in clean) > 300:
+            clean.append(dict(slot=slot_id, name=slot['name'], kind=slot['kind'], revision=slot['revision'],
+                              grams=max(MIN_DISPENSE_G, round(grams, 2))))
+        if not clean:
+            raise ValidationError('재료를 1~6개 선택해 주세요.')
+        if math.fsum(i['grams'] for i in clean) > 300:
             raise ValidationError('데모의 총 중량 한계는 300g입니다.')
         favorite = body.get('favorite', False)
         if not isinstance(favorite, bool):
@@ -193,37 +207,46 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                 if slots(db, live=True) != snapshot:
                     raise AIError('생성 중 재료가 변경되었습니다. 현재 재료로 다시 요청해 주세요.', 409)
                 recipe = validate_recipe(dict(name=result.get('name'), servings=int(servings),
-                                              mode='AI', items=items), db, manufacturing=True)
+                                              mode='AI', items=items), snapshot, manufacturing=True)
             return recipe, notice, missing
         except ValidationError:
             raise AIError('AI 배합 검증에 실패했습니다. 재료 또는 중량이 올바르지 않아 사용할 수 없습니다.') from None
 
     def update_job(db, row):
         job = json.loads(row['body'])
+        if 'powder_plan' in job and 'visual_plan' not in job:
+            job.update(visual_plan=job['powder_plan'], visual_index=job['powder_index'])
         if not job.get('demo', True) or row['status'] != 'running':
             return job
         elapsed = max(0, clock() - row['started'])
-        duration = 2.5
+        duration = DEMO_DISPENSE_SECONDS
+        step_duration = duration + STEP_SETTLE_SECONDS
         for idx, item in enumerate(job['items']):
-            fraction = min(1, max(0, (elapsed - idx * duration) / duration))
+            fraction = min(1, max(0, (elapsed - idx * step_duration) / duration))
             item['actual'] = round(item['grams'] * fraction, 2)
-            item['done'] = fraction >= 1
-        job['progress'] = min(100, round(elapsed / (len(job['items']) * duration) * 100))
+            item['done'] = elapsed >= (idx + 1) * step_duration
         if all(i['done'] for i in job['items']):
-            job['status'] = 'completed'
+            job.update(status='completed', progress=100)
             job['finished'] = clock()
+            job.update(phase=None, current_slot=None)
+        else:
+            job['progress'] = min(99, round(elapsed / (len(job['items']) * step_duration) * 100))
+            index = min(int(elapsed // step_duration), len(job['items']) - 1)
+            phase_elapsed = elapsed - index * step_duration
+            job.update(phase='dispensing' if phase_elapsed < duration else 'settling',
+                       current_slot=job['items'][index]['slot'])
         db.execute('UPDATE jobs SET status=?,body=? WHERE id=?', (job['status'], json.dumps(job, ensure_ascii=False), job['id']))
         return job
 
     def open_jobs(db):
-        rows = db.execute('SELECT * FROM jobs WHERE status IN (?,?,?,?)', OPEN_JOBS).fetchall()
+        rows = db.execute('SELECT * FROM jobs WHERE status IN (?,?,?,?,?)', OPEN_JOBS).fetchall()
         jobs = [update_job(db, row) for row in rows]
         return [job for job in jobs if job['status'] in OPEN_JOBS]
 
     def device_recipe_error(report, items):
         if not report or not report['ready']:
-            return 'Arduino가 계량할 준비가 되지 않았습니다. 연결 상태와 빈 컵을 확인해 주세요.'
-        if sum(item['grams'] for item in items) > report['max_total_g']:
+            return 'Arduino가 계량할 준비가 되지 않았습니다. 연결 상태와 로드셀의 무게 안정 여부를 확인해 주세요.'
+        if math.fsum(item['grams'] for item in items) > report['max_total_g']:
             return f'장치의 총 목표 중량 한계는 {report["max_total_g"]:g}g입니다.'
         for item in items:
             limits = report['slots'].get(item['slot'])
@@ -247,6 +270,45 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
         job.update(status='error', phase=None, live_g=None, current_slot=None,
                    error_code=code, error=error_message(code), stop_confirmed=confirmed, finished=clock())
 
+    def timed_job_ready(report):
+        return bool(report and report['manual_supported'] and report['safe'])
+
+    def receive_timed_job(db, job, manual):
+        if job['status'] == 'awaiting_next':
+            if job['id'] != launched_job:
+                # 재시작 후에는 이전 육안 배합의 남은 단계를 실행하지 않습니다.
+                job.update(status='stopped', stop_confirmed=True, finished=clock())
+                save_job(db, job)
+            return None
+        command_id = job.get('actuator_id', job['id'])
+        if manual is None or manual['id'] != command_id:
+            finish_error(job, 'JOB_LOST', True)
+        elif manual['phase'] == 'running':
+            if (manual['slot'], manual['duration_ms']) != (job['slot'], job['duration_ms']):
+                job.update(error_code='INVALID_REPORT', error=error_message('INVALID_REPORT'))
+            stopping = (job['status'] in ('stopping', 'unconfirmed')
+                        or job['id'] != launched_job or bool(job.get('error_code')))
+            job['status'] = 'stopping' if stopping else 'running'
+            save_job(db, job)
+            if stopping:
+                return dict(command='STOP', job_id=command_id)
+            return None
+        elif manual['phase'] == 'error' or job.get('error_code'):
+            finish_error(job, job.get('error_code') or manual['error_code'] or 'UNKNOWN', True)
+        elif (manual['slot'], manual['duration_ms']) != (job['slot'], job['duration_ms']):
+            finish_error(job, 'INVALID_REPORT', True)
+        elif job.get('visual_plan'):
+            accepted = job.pop('accept_current', False)
+            step_done = accepted or (manual['phase'] == 'completed' and job['status'] != 'stopping')
+            if step_done and job['visual_index'] + 1 < len(job['visual_plan']):
+                job.update(status='awaiting_next', stop_confirmed=True, command_sent=False)
+            else:
+                job.update(status='completed' if step_done else 'stopped', stop_confirmed=True, finished=clock())
+        else:
+            job.update(status=manual['phase'], stop_confirmed=True, finished=clock())
+        save_job(db, job)
+        return None
+
     def receive_uart(report):
         """장치 상태를 기록하고, 필요하면 한 번 보낼 시작/정지 명령을 반환합니다."""
         nonlocal last_report, last_report_at, pending_start, launched_job
@@ -266,7 +328,11 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
 
             measured = report['job']
             active_on_board = measured is not None and measured['phase'] in DEVICE_PHASES
-            if not report['safe'] and not active_on_board:
+            manual = report['manual']
+            timed = bool(job and job.get('operation') == 'timed')
+            own_manual = (timed and job['command_sent'] and manual
+                          and manual['id'] == job.get('actuator_id', job['id']) and manual['phase'] == 'running')
+            if not report['safe'] and not active_on_board and not own_manual:
                 pending_start, launched_job = None, None
                 if job:
                     if job['command_sent']:
@@ -275,26 +341,32 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                     else:
                         finish_error(job, 'OUTPUT', True)
                     save_job(db, job)
-                manual = report.get('manual')
                 if manual and manual['phase'] == 'running':
                     return dict(command='STOP', job_id=manual['id'])
                 return None
-            if active_on_board and (job is None or job['id'] != measured['id']):
+            if active_on_board and (job is None or timed or job['id'] != measured['id']):
                 return dict(command='STOP', job_id=measured['id'])
             if job is None:
                 return None
 
             if pending_start == job['id']:
                 pending_start = None
-                if device_recipe_error(report, job['items']):
+                ready = timed_job_ready(report) if timed else not device_recipe_error(report, job['items'])
+                if not ready:
                     finish_error(job, 'NOT_READY', True)
                     save_job(db, job)
                     return None
                 job['command_sent'] = True
                 launched_job = job['id']
                 save_job(db, job)
+                if timed:
+                    return dict(command='MANUAL_START', job_id=job.get('actuator_id', job['id']), slot=job['slot'],
+                                duration_ms=job['duration_ms'])
                 return dict(command='START', job_id=job['id'],
                             items=[dict(slot=i['slot'], target_g=i['grams']) for i in job['items']])
+
+            if timed:
+                return receive_timed_job(db, job, manual)
 
             if measured is None or measured['id'] != job['id']:
                 finish_error(job, 'JOB_LOST', not job['command_sent'])
@@ -314,9 +386,19 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                 return None if report['safe'] else dict(command='STOP', job_id=job['id'])
 
             for item, result in zip(job['items'], measured['items']):
-                item.update(actual=result['actual_g'], done=result['done'])
+                code = result['error_code']
+                item.update(actual=result['actual_g'], done=result['done'],
+                            error_code=code, error=error_message(code) if code else None)
+            if job.get('tare_g') is None and measured['tare_g'] is not None:
+                job['tare_g'] = measured['tare_g']
             done = sum(i['done'] for i in job['items'])
             phase = measured['phase']
+            observed = sum(i['actual'] for i in job['items'] if isinstance(i['actual'], (int, float)))
+            current_item = next((i for i in job['items'] if i['slot'] == measured['current_slot']), None)
+            if current_item and current_item['actual'] is None and isinstance(measured['live_g'], (int, float)):
+                observed += measured['live_g']
+            if current_item is None or current_item['actual'] is not None or measured['live_g'] is not None:
+                job['cumulative_g'] = observed
             job.update(phase=phase, current_slot=measured['current_slot'], live_g=measured['live_g'],
                        progress=100 if phase == 'completed' else min(99, 100 * done // len(job['items'])))
             if phase not in DEVICE_PHASES:
@@ -348,6 +430,13 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
     def too_large(error):
         return jsonify(error='요청 데이터가 너무 큽니다.'), 413
 
+    @app.before_request
+    def check_device_request_origin():
+        if uart_mode and request.endpoint in ('start_job', 'edit_slot', 'stop_job'):
+            origin = request.headers.get('Origin')
+            if origin is not None and origin != request.host_url.rstrip('/'):
+                return jsonify(error='Flask 서버와 같은 주소의 웹 화면에서 요청해 주세요.'), 403
+
     @app.get('/')
     def index():
         return app.send_static_file('index.html')
@@ -357,22 +446,25 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
         with lock, connect() as db:
             rows = db.execute('SELECT * FROM jobs WHERE id NOT IN (SELECT id FROM hidden_jobs) ORDER BY started DESC').fetchall()
             jobs = [update_job(db, r) for r in rows]
+            has_open_job = any(job['status'] in OPEN_JOBS for job in jobs)
+            timed_job = next((job for job in jobs if job.get('operation') == 'timed'), None)
             recipes = [json.loads(r['body']) for r in db.execute('SELECT body FROM recipes ORDER BY rowid DESC')]
             report = fresh_report()
             device = dict(mode=mode, connected=report is not None)
             if uart_mode:
-                device.update(ready=bool(report and report['ready']
-                                        and not any(j['status'] in OPEN_JOBS for j in jobs)),
+                device.update(ready=bool(report and report['ready'] and not has_open_job),
+                              timed_ready=bool(timed_token) and timed_job_ready(report) and not has_open_job,
+                              timed_supported=bool(report and report['manual_supported']), timed_job=timed_job,
                               max_total_g=report['max_total_g'] if report else None,
+                              scale_raw=report['raw'] if report else None,
                               level_raw=report.get('level_raw') if report else None,
                               error=error_message(report['error_code']) if report and report['error_code'] else None)
-            return jsonify(slots=slots(db, live=True, inventory=True), recipes=recipes, jobs=jobs, device=device,
+            return jsonify(slots=slots(db, live=True, inventory=True), recipes=recipes,
+                           jobs=[job for job in jobs if job.get('operation') != 'timed'], device=device,
                            ai={'configured': bool(app.config['OPENAI_API_KEY'] and app.config['OPENAI_MODEL'])})
 
     @app.put('/api/slots/<slot_id>')
     def edit_slot(slot_id):
-        if not control_allowed():
-            return jsonify(error='장치 제어 키를 확인해 주세요.'), 403
         body = payload()
         name = body.get('name')
         if not isinstance(name, str) or len(name.strip()) > 30:
@@ -437,7 +529,7 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
             snapshot = slots(db, live=True)
             if current is not None:
                 try:
-                    current = validate_recipe(current, db, manufacturing=True)
+                    current = validate_recipe(current, snapshot, manufacturing=True)
                 except ValidationError:
                     raise AIError('이전 배합의 재료가 변경되었거나 부족합니다. 새 대화에서 다시 제안받아 주세요.', 409) from None
         if not ai_lock.acquire(blocking=False):
@@ -469,7 +561,7 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
         with lock, connect() as db:
             if recipe_id and not db.execute('SELECT id FROM recipes WHERE id=?', (recipe_id,)).fetchone():
                 return jsonify(error='레시피를 찾을 수 없습니다.'), 404
-            recipe = validate_recipe(body, db)
+            recipe = validate_recipe(body, slots(db))
             recipe['id'] = recipe_id or uuid.uuid4().hex
             db.execute('INSERT INTO recipes VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
                        (recipe['id'], json.dumps(recipe, ensure_ascii=False)))
@@ -499,8 +591,6 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
     @app.post('/api/jobs')
     def start_job():
         nonlocal pending_start
-        if not control_allowed():
-            return jsonify(error='장치 제어 키를 확인해 주세요.'), 403
         body = payload()
         if body.get('approved') is not True:
             raise ValidationError('배합을 확인한 뒤 제조를 승인해 주세요.')
@@ -510,15 +600,21 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
         with lock, connect() as db:
             previous = db.execute('SELECT * FROM jobs WHERE request_key=?', (key,)).fetchone()
             if previous:
-                return jsonify(update_job(db, previous))
+                job = update_job(db, previous)
+                if job.get('operation') == 'timed':
+                    return jsonify(error='이미 다른 구동 요청에 사용된 요청 키입니다.'), 409
+                return jsonify(job)
             if open_jobs(db):
                 return jsonify(error='진행 중이거나 정지 확인을 기다리는 제조가 있습니다.'), 409
-            recipe = validate_recipe(body.get('recipe', {}) if isinstance(body.get('recipe'), dict) else {}, db, manufacturing=True)
+            recipe = validate_recipe(body.get('recipe', {}) if isinstance(body.get('recipe'), dict) else {},
+                                     slots(db), manufacturing=True)
+            # 분말을 먼저 배출하고, 같은 종류에서는 목표 중량이 작은 재료부터 처리합니다.
+            recipe['items'].sort(key=lambda item: (item['kind'] != 'powder', item['grams']))
             if uart_mode:
                 report = fresh_report()
                 if error := device_recipe_error(report, recipe['items']):
                     return jsonify(error=error), 503 if not report or not report['ready'] else 400
-            job = dict(recipe, id=uuid.uuid4().hex, started=clock(),
+            job = dict(recipe, id=uuid.uuid4().hex, started=clock(), cumulative_g=0.0,
                        status='starting' if uart_mode else 'running', progress=0, demo=not uart_mode)
             job['items'] = [dict(i, actual=None if uart_mode else 0, done=False) for i in recipe['items']]
             if uart_mode:
@@ -526,6 +622,109 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
                 pending_start = job['id']
             db.execute('INSERT INTO jobs VALUES (?,?,?,?,?)', (job['id'], key, job['started'], job['status'], json.dumps(job, ensure_ascii=False)))
         return jsonify(job), 201
+
+    @app.post('/api/jobs/timed')
+    def start_timed_job():
+        nonlocal pending_start
+        if not uart_mode:
+            return jsonify(error='시간 구동은 UART 모드에서 사용할 수 있습니다.'), 409
+        if not timed_control_allowed():
+            return jsonify(error='시간 구동 API의 제어 키를 확인해 주세요.'), 403
+        body = payload()
+        if body.get('approved') is not True:
+            raise ValidationError('슬롯과 구동 시간을 확인하고 실제 구동을 승인해 주세요.')
+        key = text(body.get('request_key'), '작업 요청 키', 100)
+        slot_id = body.get('slot')
+        duration = body.get('duration_ms')
+        revision = body.get('revision')
+        visual = 'visual_slots' in body or 'powder_slots' in body
+        if visual:
+            if 'visual_slots' in body and 'powder_slots' in body:
+                raise ValidationError('배합 목록을 한 번만 보내 주세요.')
+            legacy = 'powder_slots' in body
+            requested = body['powder_slots' if legacy else 'visual_slots']
+            allowed_slots = SLOT_IDS[:4] if legacy else SLOT_IDS
+            if not isinstance(requested, list) or not 1 <= len(requested) <= len(allowed_slots):
+                raise ValidationError(f'배합 슬롯을 1~{len(allowed_slots)}개 선택해 주세요.')
+            if any(not isinstance(item, dict) or item.get('slot') not in allowed_slots
+                   or type(item.get('revision')) is not int for item in requested):
+                raise ValidationError('배합 슬롯과 재료 설정을 확인해 주세요.')
+            selections = [(item['slot'], item['revision']) for item in requested]
+            if len({slot for slot, _ in selections}) != len(selections):
+                raise ValidationError('배합 슬롯은 한 번씩만 선택해 주세요.')
+            duration = 10000  # 육안 확인 배합의 기존 단계별 제한
+        else:
+            if slot_id not in SLOT_IDS or type(revision) is not int:
+                raise ValidationError('구동할 슬롯을 확인해 주세요.')
+            if type(duration) is not int or not 1 <= duration <= MAX_MANUAL_MS:
+                raise ValidationError(f'구동 시간은 1~{MAX_MANUAL_MS}ms 정수로 입력해 주세요.')
+            selections = [(slot_id, revision)]
+        with lock, connect() as db:
+            previous = db.execute('SELECT * FROM jobs WHERE request_key=?', (key,)).fetchone()
+            if previous:
+                job = update_job(db, previous)
+                plan = job.get('visual_plan')
+                saved = [(item['slot'], item['revision']) for item in plan] if plan else [(job.get('slot'), job.get('revision'))]
+                if (job.get('operation') != 'timed' or bool(plan) != visual or saved != selections
+                        or job.get('duration_ms') != duration):
+                    return jsonify(error='이미 다른 구동 요청에 사용된 요청 키입니다.'), 409
+                return jsonify(job)
+            if open_jobs(db):
+                return jsonify(error='진행 중이거나 정지 확인을 기다리는 작업이 있습니다.'), 409
+            if not timed_job_ready(fresh_report()):
+                return jsonify(error='시간 구동이 가능한 Mega의 연결과 정지 상태를 확인해 주세요.'), 503
+            registered = {slot['id']: slot for slot in slots(db)}
+            items = []
+            for slot_id, revision in selections:
+                slot = registered[slot_id]
+                if slot['revision'] != revision or not slot['name'] or not slot['available']:
+                    return jsonify(error='슬롯 설정이 바뀌었거나 사용 중지 상태입니다.'), 409
+                items.append(dict(slot=slot_id, name=slot['name'], revision=revision))
+            job = dict(id=uuid.uuid4().hex, operation='timed', **items[0],
+                       duration_ms=duration, started=clock(), status='starting',
+                       demo=False, command_sent=False, stop_confirmed=None)
+            if visual:
+                job.update(visual_plan=items, visual_index=0)
+                if legacy:
+                    job.update(powder_plan=items, powder_index=0)
+            db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?, ?)',
+                       (job['id'], key, job['started'], job['status'], json.dumps(job, ensure_ascii=False)))
+            pending_start = job['id']
+        return jsonify(job), 201
+
+    @app.post('/api/jobs/<job_id>/powder-step')
+    @app.post('/api/jobs/<job_id>/visual-step')
+    def visual_step(job_id):
+        nonlocal pending_start
+        if not uart_mode:
+            return jsonify(error='배합 구동은 UART 모드에서 사용할 수 있습니다.'), 409
+        if not timed_control_allowed():
+            return jsonify(error='시간 구동 API의 제어 키를 확인해 주세요.'), 403
+        body = payload()
+        action, index = body.get('action'), body.get('index')
+        if action not in ('finish', 'next') or type(index) is not int:
+            raise ValidationError('현재 배합 구동 단계를 확인해 주세요.')
+        with lock, connect() as db:
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            job = update_job(db, row) if row else None
+            if not job or not job.get('visual_plan'):
+                return jsonify(error='배합 구동 작업을 찾을 수 없습니다.'), 404
+            if index != job['visual_index']:
+                return jsonify(error='이미 배합 구동 단계가 변경되었습니다.'), 409
+            if action == 'finish' and job['status'] == 'running':
+                job.update(status='stopping', accept_current=True)
+            elif action == 'next' and job['status'] == 'awaiting_next':
+                if not timed_job_ready(fresh_report()):
+                    return jsonify(error='다음 구동 전에 Mega의 연결과 정지 상태를 확인해 주세요.'), 503
+                job.update(job['visual_plan'][index + 1], visual_index=index + 1,
+                           actuator_id=uuid.uuid4().hex, status='starting', command_sent=False, stop_confirmed=None)
+                if 'powder_plan' in job:
+                    job['powder_index'] = job['visual_index']
+                pending_start = job['id']
+            else:
+                return jsonify(error='현재 상태에서 이 배합 구동 작업을 요청할 수 없습니다.'), 409
+            save_job(db, job)
+        return jsonify(job)
 
     @app.delete('/api/jobs/<job_id>')
     @app.post('/api/jobs/<job_id>/recipe')
@@ -535,13 +734,15 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
             if not row:
                 return jsonify(error='제조 이력을 찾을 수 없습니다.'), 404
             job = update_job(db, row)
+            if job.get('operation') == 'timed':
+                return jsonify(error='제조 이력을 찾을 수 없습니다.'), 404
             if job['status'] in OPEN_JOBS:
                 return jsonify(error='제조가 끝나거나 중단된 뒤 다시 시도해 주세요.'), 409
             if request.method == 'DELETE':
                 # Keep the request key so a retry cannot manufacture again.
                 db.execute('INSERT INTO hidden_jobs VALUES (?)', (job_id,))
                 return jsonify(ok=True)
-            recipe = validate_recipe(dict(job, favorite=False), db)
+            recipe = validate_recipe(dict(job, favorite=False), slots(db))
             recipe['id'] = uuid.uuid4().hex
             db.execute('INSERT INTO recipes VALUES (?,?)',
                        (recipe['id'], json.dumps(recipe, ensure_ascii=False)))
@@ -550,19 +751,20 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
     @app.post('/api/jobs/<job_id>/stop')
     def stop_job(job_id):
         nonlocal pending_start
-        if not control_allowed():
-            return jsonify(error='장치 제어 키를 확인해 주세요.'), 403
         with lock, connect() as db:
             row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
             if not row:
                 return jsonify(error='작업을 찾을 수 없습니다.'), 404
             job = update_job(db, row)
+            if uart_mode and job.get('operation') == 'timed' and not timed_control_allowed():
+                return jsonify(error='시간 구동 API의 제어 키를 확인해 주세요.'), 403
             if job.get('demo', True) and job['status'] == 'running':
                 job.update(status='stopped', finished=clock())
                 save_job(db, job)
             elif job['status'] in OPEN_JOBS and not job.get('demo', True):
                 if not uart_mode:
                     return jsonify(error='이 실제 제조의 정지를 확인하려면 UART 모드로 연결해 주세요.'), 503
+                job.pop('accept_current', None)
                 if not job['command_sent']:
                     pending_start = None
                     job.update(status='stopped', finished=clock(), stop_confirmed=True)
@@ -589,7 +791,7 @@ def create_app(database=None, clock=time.time, *, device_mode=None, uart_open=No
 if __name__ == '__main__':
     app = create_app()
     try:
-        app.run(host=os.environ.get('HOST', '127.0.0.1'), port=int(os.environ.get('PORT', 8000)), debug=False)
+        app.run(host=os.environ.get('HOST', '0.0.0.0'), port=int(os.environ.get('PORT', 8001)), debug=False)
     finally:
         if 'uart_link' in app.extensions:
             app.extensions['uart_link'].close()

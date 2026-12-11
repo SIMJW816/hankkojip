@@ -13,33 +13,35 @@
 - 종료된 제조 이력 삭제(확인창 제공), 이력의 목표 중량을 내 레시피로 저장
 - 서버 주소 설정, 통신 오류 표시와 재연결
 
-기본 모드는 모의 계량입니다. 실제 계량은 [Pi·Arduino 연동 안내](../HARDWARE_INTEGRATION.md)에 따라 서버와 보드를 준비한 뒤, 앱의 **서버 연결**에서 Pi의 주소와 **실계량 제어 키**를 입력합니다. 앱은 시작 요청과 장치 준비 상태를 Flask에서 확인하고, 제조 이력에서 모의 값과 실측값을 구분합니다. 화면을 닫아도 장치 제어는 서버와 Arduino에서 계속되며 앱을 다시 열면 결과를 조회합니다.
+기본 모드는 모의 계량입니다. [Mega 연동 안내](../firmware/hankkojip_mega/README.md)에 따라 보드와 Flask 서버를 준비합니다. 앱의 기본 서버 주소는 `http://192.168.0.146:8001`이며, 실제 Pi 주소가 다르면 앱의 **서버 연결**에서 바꿉니다. 분말 잔량과 빈 컵을 확인한 뒤 최종 승인하면 실계량을 시작합니다. 제조 이력에서 모의 값과 실측값을 구분합니다. 화면을 닫아도 계량은 서버와 Arduino에서 계속되며 앱을 다시 열면 결과를 조회합니다.
 
 ## iPhone 시연
 
 Flutter SDK(Dart 3.13.5 이상 포함), Xcode와 iOS 개발 환경이 필요합니다.
 
-1. 저장소 루트에서 서버를 실행합니다. 아래 명령은 모의 계량 시연용 Wi-Fi에서 사용합니다.
+1. 서버 컴퓨터의 저장소 루트에서 서버를 실행합니다. 웹과 앱은 같은 서버와 데이터를 사용합니다.
 
    ```sh
-   DEVICE_MODE=demo HOST=0.0.0.0 .venv/bin/python app.py
+   .venv/bin/python app.py
    ```
 
-2. iPhone과 Mac을 같은 Wi-Fi에 연결합니다. Mac 시스템 설정의 네트워크에서 로컬 IP를 확인합니다.
-3. iPhone을 Mac에 연결하고 신뢰 및 개발자 모드를 설정합니다. Xcode에서 `ios/Runner.xcworkspace`를 열고 Runner의 Signing & Capabilities에서 본인 Team을 선택합니다. 필요하면 Bundle Identifier를 본인에게 고유한 값으로 변경합니다.
-4. 앱 디렉터리에서 실행합니다.
+   `.env`의 `DEVICE_MODE`가 `uart`이면 실제 장치 모드입니다. 모의 시연만 하려면 `DEVICE_MODE=demo .venv/bin/python app.py`로 실행합니다. 기본 설정은 모든 네트워크 인터페이스에서 접속을 받으며 사용자 인증이 없으므로 신뢰할 수 있는 시험망에서만 사용하고 인터넷에 포트를 공개하지 마세요.
+
+2. iPhone과 서버 컴퓨터를 같은 내부망에 연결합니다. 서버 IP가 `192.168.0.146`인지 확인합니다. IP가 다르면 아래 빌드 명령의 서버 주소를 실제 IP로 바꿉니다.
+3. 앱을 설치할 Mac에 iPhone을 연결하고 신뢰 및 개발자 모드를 설정합니다. Xcode에서 `ios/Runner.xcworkspace`를 열고 Runner의 Signing & Capabilities에서 본인 Team을 선택합니다. 필요하면 Bundle Identifier를 본인에게 고유한 값으로 변경합니다.
+4. Mac의 앱 디렉터리에서 실행합니다. 기본 서버 주소가 맞으면 `--dart-define` 없이 실행할 수 있습니다.
 
    ```sh
    cd mobile
    flutter pub get
    flutter devices
-   flutter run -d <아이폰-device-id> --dart-define=API_BASE_URL=http://192.168.0.10:8000
+   flutter run -d <아이폰-device-id>
    ```
 
-   주소는 실제 Mac의 IP로 바꿉니다. 앱 우측 상단 설정에서도 서버 주소를 바꿀 수 있습니다. 설정에서 바꾼 주소는 앱 종료 후 유지되지 않으므로 시연에는 `--dart-define`을 권장합니다. 로컬 네트워크 접근 권한을 허용하고 Mac 방화벽의 서버 접근도 확인합니다.
+   서버 IP가 다르면 `flutter run -d <아이폰-device-id> --dart-define=API_BASE_URL=http://서버IP:8001`로 실행합니다. 앱 우측 상단 설정에서도 서버 주소를 바꿀 수 있지만, 설정에서 바꾼 주소는 앱 종료 후 유지되지 않습니다. 기존에 설치된 앱에 새 기본 주소를 적용하려면 앱을 다시 빌드·설치하세요. 로컬 네트워크 접근 권한을 허용하고 서버 컴퓨터 방화벽도 확인합니다.
 
-- iOS 시뮬레이터: 기본 주소 `http://127.0.0.1:8000` 사용 가능
-- iPhone 실기기: `127.0.0.1`은 iPhone 자체이므로 Mac의 IP 사용
+- iOS 시뮬레이터: 서버가 같은 Mac에서 실행 중이면 `--dart-define=API_BASE_URL=http://127.0.0.1:8001` 사용 가능
+- iPhone 실기기: `127.0.0.1`은 iPhone 자체이므로 Flask 서버의 IP 사용
 - 로컬 HTTP 연결을 위한 iOS 로컬 네트워크 사용 설명 및 ATS 로컬 네트워크 설정 포함
 
 ## Android
@@ -47,10 +49,10 @@ Flutter SDK(Dart 3.13.5 이상 포함), Xcode와 iOS 개발 환경이 필요합�
 같은 Dart 코드를 사용합니다. Android SDK·에뮬레이터 또는 USB 디버깅한 기기가 필요합니다.
 
 ```sh
-flutter run -d <안드로이드-device-id> --dart-define=API_BASE_URL=http://192.168.0.10:8000
+flutter run -d <안드로이드-device-id> --dart-define=API_BASE_URL=http://192.168.0.146:8001
 ```
 
-Android 기본 에뮬레이터에서는 Mac 서버 주소로 `http://10.0.2.2:8000`을 사용합니다. 인터넷 권한은 포함되어 있고 로컬 HTTP는 debug/profile 빌드에서만 허용합니다. release 배포에는 HTTPS 서버 주소와 별도의 서명 설정이 필요합니다.
+서버 IP가 다르면 실제 주소로 변경합니다. Android 기본 에뮬레이터에서는 에뮬레이터를 실행하는 컴퓨터의 서버 주소로 `http://10.0.2.2:8001`을 사용합니다. 인터넷 권한은 포함되어 있고 로컬 HTTP는 debug/profile 빌드에서만 허용합니다. release 배포에는 HTTPS 서버 주소와 별도의 서명 설정이 필요합니다.
 
 ## 검증
 

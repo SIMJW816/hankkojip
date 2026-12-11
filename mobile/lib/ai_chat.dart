@@ -36,11 +36,14 @@ class _AiDemoChatState extends State<AiDemoChat> {
   final history = <Map<String, String>>[];
   Map<String, dynamic>? currentRecipe;
   bool busy = false;
+  int conversationVersion = 0;
 
   @override
   void didUpdateWidget(covariant AiDemoChat oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.api != null && oldWidget.api?.base != widget.api?.base) {
+      conversationVersion++;
+      busy = false;
       history.clear();
       currentRecipe = null;
       input.clear();
@@ -96,6 +99,7 @@ class _AiDemoChatState extends State<AiDemoChat> {
       add('상단 설정에서 Flask 서버를 연결한 뒤 다시 보내 주세요.');
       return;
     }
+    final version = conversationVersion;
     setState(() => busy = true);
     scrollToLatest();
     try {
@@ -108,10 +112,16 @@ class _AiDemoChatState extends State<AiDemoChat> {
           'current_recipe': currentRecipe,
         },
       );
-      if (!mounted || widget.api?.base != api.base) return;
-      final reply = response['message'] as String;
-      final recipe = response['recipe'] as Map<String, dynamic>?;
-      final foods = (response['foods'] as List).cast<String>();
+      if (!mounted || version != conversationVersion) return;
+      final reply = response['message'];
+      final rawFoods = response['foods'];
+      if (reply is! String ||
+          rawFoods is! List ||
+          rawFoods.any((food) => food is! String)) {
+        throw ApiException('AI 대화 응답 형식이 올바르지 않습니다.');
+      }
+      final recipe = parseAiRecipe(response['recipe']);
+      final foods = rawFoods.cast<String>();
       final options = foods
           .asMap()
           .entries
@@ -139,12 +149,14 @@ class _AiDemoChatState extends State<AiDemoChat> {
       if (recipe != null) currentRecipe = recipe;
       add(reply, recipe: recipe, foods: foods);
     } catch (e) {
-      if (mounted && widget.api?.base == api.base) {
+      if (mounted && version == conversationVersion) {
         input.text = text;
         add('답변을 불러오지 못했어요: $e\n입력한 메시지를 확인하고 다시 보내 주세요.');
       }
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted && version == conversationVersion) {
+        setState(() => busy = false);
+      }
     }
   }
 
@@ -159,8 +171,11 @@ class _AiDemoChatState extends State<AiDemoChat> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: buildChat);
+
+  Widget buildChat(BuildContext context, BoxConstraints constraints) {
     final colors = Theme.of(context).colorScheme;
+    final compact = constraints.maxHeight < 360;
     final choices = currentRecipe == null
         ? ['오늘 뭐 먹지?', '양념 배합 만들기']
         : ['덜 짜게 해줘', '대체 재료 알려줘'];
@@ -170,27 +185,28 @@ class _AiDemoChatState extends State<AiDemoChat> {
           constraints: const BoxConstraints(maxWidth: 760),
           child: Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'AI 배합 도우미',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.bold,
+              if (!compact)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'AI 배합 도우미',
+                        style: TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
-                    ),
-                    const Text('음식 추천부터 양념 배합까지 대화해 보세요.'),
-                    TextButton.icon(
-                      onPressed: busy ? null : reset,
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('새 대화'),
-                    ),
-                  ],
+                      const Text('음식 추천부터 양념 배합까지 대화해 보세요.'),
+                      TextButton.icon(
+                        onPressed: busy ? null : reset,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('새 대화'),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
               Expanded(
                 child: ListView.builder(
                   controller: scroll,
@@ -261,6 +277,7 @@ class _AiDemoChatState extends State<AiDemoChat> {
                                         child: FittedBox(
                                           child: IngredientJar(
                                             color: slotColor(i['slot']),
+                                            slotId: i['slot'] as String?,
                                             ingredientName:
                                                 i['name'] as String?,
                                             liquid: i['kind'] == 'liquid',
@@ -334,20 +351,21 @@ class _AiDemoChatState extends State<AiDemoChat> {
                     ),
                   ),
                 ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Wrap(
-                  spacing: 8,
-                  children: choices
-                      .map(
-                        (c) => ActionChip(
-                          label: Text(c),
-                          onPressed: busy ? null : () => send(c),
-                        ),
-                      )
-                      .toList(),
+              if (!compact)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Wrap(
+                    spacing: 8,
+                    children: choices
+                        .map(
+                          (c) => ActionChip(
+                            label: Text(c),
+                            onPressed: busy ? null : () => send(c),
+                          ),
+                        )
+                        .toList(),
+                  ),
                 ),
-              ),
               Padding(
                 padding: const EdgeInsets.all(12),
                 child: Row(
@@ -359,7 +377,7 @@ class _AiDemoChatState extends State<AiDemoChat> {
                         enabled: !busy,
                         maxLength: 500,
                         minLines: 1,
-                        maxLines: 3,
+                        maxLines: compact ? 1 : 3,
                         textInputAction: TextInputAction.send,
                         onSubmitted: (_) => send(),
                         decoration: const InputDecoration(
@@ -369,6 +387,12 @@ class _AiDemoChatState extends State<AiDemoChat> {
                         ),
                       ),
                     ),
+                    if (compact)
+                      IconButton(
+                        onPressed: busy ? null : reset,
+                        icon: const Icon(Icons.refresh),
+                        tooltip: '새 대화',
+                      ),
                     IconButton.filled(
                       onPressed: busy ? null : () => send(),
                       icon: const Icon(Icons.send),

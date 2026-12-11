@@ -7,6 +7,8 @@ import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 
 
 SLOT_IDS = ('P1', 'P2', 'P3', 'P4', 'L1', 'L2')
@@ -17,6 +19,9 @@ MAX_FRAME = 1536
 STATUS_INTERVAL = 0.2
 STATUS_TIMEOUT = 0.45
 STATUS_MAX_AGE = 1.0
+USB_BOOT_DELAY = 2.0
+MAX_MANUAL_MS = 1000000  # Mega 펌웨어의 MAX_MANUAL_MS와 동일한 시간 구동 한도
+ITEM_ERRORS = ('NO_FLOW', 'DISPENSE_TIMEOUT', 'MATERIAL', 'OUT_OF_TOLERANCE')
 LOGGER = logging.getLogger(__name__)
 
 ERRORS = {
@@ -36,6 +41,7 @@ ERRORS = {
     'DISPENSE_TIMEOUT': '재료 배출 시간이 초과되었습니다.',
     'UNSTABLE': '무게가 안정되지 않았습니다.',
     'OUT_OF_TOLERANCE': '실측량이 허용 오차를 벗어났습니다.',
+    'ITEMS_FAILED': '일부 재료의 배출이 기준에 맞지 않습니다. 재료별 결과를 확인해 주세요.',
     'WATCHDOG': '통신이 끊겨 Arduino가 배출을 정지했습니다.',
     'SESSION_CHANGED': '제어 서버 연결이 바뀌어 배출을 정지했습니다.',
     'CONFIG': 'Arduino의 핀과 보정값을 설정해 주세요.',
@@ -64,6 +70,9 @@ def decode_status(status):
     limit = status.get('max_total_g')
     if limit is not None and not valid_weight(limit, positive=True):
         raise ValueError('잘못된 총 중량 한계')
+    raw = status.get('raw')
+    if raw is not None and (type(raw) is not int or not -0x800000 < raw < 0x7fffff):
+        raise ValueError('잘못된 로드셀 원시값')
     slots = {}
     for slot, info in status['slots'].items():
         if (slot not in SLOT_IDS or not isinstance(info, dict)
@@ -76,7 +85,7 @@ def decode_status(status):
         sensor = info.get('has_level_sensor', True)
         percent = info.get('remaining_pct')
         if ((present is not None and type(present) is not bool) or type(check) is not bool or type(sensor) is not bool
-                or (not sensor and (slot not in SLOT_IDS[:4] or present is not None or check or percent is not None))
+                or (not sensor and (present is not None or check or percent is not None))
                 or (check and (slot not in SLOT_IDS[:4] or present is not None))
                 or (percent is not None and (type(percent) is not int or not 0 <= percent <= 100
                                              or (present is None and not check)))):
@@ -93,25 +102,30 @@ def decode_status(status):
             raise ValueError('잘못된 장치 작업 상태')
         items, seen = [], set()
         for item in job['items']:
+            item_error = item.get('error_code') if isinstance(item, dict) else None
             if (not isinstance(item, dict) or item.get('slot') not in SLOT_IDS
                     or item['slot'] in seen or not valid_weight(item.get('target_g'), positive=True)
                     or type(item.get('done')) is not bool
                     or (item.get('actual_g') is not None and not valid_weight(item['actual_g']))
-                    or (item['done'] and item.get('actual_g') is None)):
+                    or (item['done'] and item.get('actual_g') is None)
+                    or (item_error is not None and (not isinstance(item_error, str) or item_error not in ITEM_ERRORS))):
                 raise ValueError('잘못된 계량 결과')
             seen.add(item['slot'])
             items.append(dict(slot=item['slot'], target_g=item['target_g'],
-                              actual_g=item.get('actual_g'), done=item['done']))
+                              actual_g=item.get('actual_g'), done=item['done'], error_code=item_error))
         current = job.get('current_slot')
         live = job.get('live_g')
+        tare = job.get('tare_g')
         if ((current is not None and (not isinstance(current, str) or current not in seen))
                 or (live is not None and (current is None or not valid_weight(live)))
+                or (tare is not None and not valid_weight(tare, positive=True))
                 or (job['phase'] in POWDER_PHASES and current not in SLOT_IDS[:4])
-                or (job['phase'] == 'completed' and (not items or not all(i['done'] for i in items)))
+                or (job['phase'] == 'completed' and
+                    (not items or not all(i['done'] and not i['error_code'] for i in items)))
                 or (job['phase'] in DEVICE_PHASES and not items)):
             raise ValueError('잘못된 작업 진행 상태')
         code = job.get('error_code')
-        job = dict(id=job['id'], phase=job['phase'], items=items, current_slot=current, live_g=live,
+        job = dict(id=job['id'], phase=job['phase'], items=items, current_slot=current, live_g=live, tare_g=tare,
                    error_code=(code if code in ERRORS else 'UNKNOWN') if isinstance(code, str) else None)
     level_raw = status.get('level_raw')
     if (level_raw is not None and (not isinstance(level_raw, list) or len(level_raw) != 2
@@ -125,10 +139,12 @@ def decode_status(status):
                 or manual.get('slot') not in SLOT_IDS
                 or manual.get('phase') not in ('running', 'completed', 'stopped', 'error')
                 or type(manual.get('duration_ms')) is not int
-                or not 0 <= manual['duration_ms'] <= 10000
+                or not 0 <= manual['duration_ms'] <= MAX_MANUAL_MS
                 or (manual['phase'] != 'error' and manual['duration_ms'] == 0)):
             raise ValueError('잘못된 수동 시험 상태')
         manual = {key: manual.get(key) for key in ('id', 'slot', 'phase', 'duration_ms', 'error_code')}
+        code = manual['error_code']
+        manual['error_code'] = code if isinstance(code, str) and code in ERRORS else None
     active = job is not None and job['phase'] in DEVICE_PHASES
     manual_active = manual is not None and manual['phase'] == 'running'
     if ((active and manual_active) or ((active or manual_active) and status['safe'])
@@ -136,8 +152,8 @@ def decode_status(status):
             or (status['ready'] and (not status['safe'] or not slots or limit is None))):
         raise ValueError('장치의 준비/정지 상태가 작업 상태와 다릅니다.')
     code = status.get('error_code')
-    return dict(ready=status['ready'], safe=status['safe'], max_total_g=limit,
-                slots=slots, job=job, manual=manual, level_raw=level_raw,
+    return dict(ready=status['ready'], safe=status['safe'], max_total_g=limit, raw=raw,
+                slots=slots, job=job, manual=manual, manual_supported='manual' in status, level_raw=level_raw,
                 error_code=code if isinstance(code, str) and code in ERRORS else None)
 
 
@@ -145,18 +161,24 @@ class UartLink:
     """GET_STATUS로 결과를 회수합니다. START는 재전송하지 않습니다."""
 
     def __init__(self, port, baud, report, opener=None):
+        self.halt = threading.Event()
         if opener is None:
             import serial
 
+            @contextmanager
             def opener():
-                return serial.Serial(port, baud, timeout=0.03, write_timeout=0.2, exclusive=True)
+                with serial.Serial(port, baud, timeout=0.03, write_timeout=0.2, exclusive=True) as connection:
+                    # USB 포트를 열면 Mega가 재부팅될 수 있어 첫 전송 전에 기다립니다.
+                    usb_serial = Path(port).resolve().name.startswith(('ttyACM', 'ttyUSB'))
+                    if usb_serial and not self.halt.wait(USB_BOOT_DELAY):
+                        connection.reset_input_buffer()
+                    yield connection
 
         self.open_port = opener
         self.report = report
         self.session = uuid.uuid4().hex
         self.seq = 0
         self.last_status = 0
-        self.halt = threading.Event()
         self.thread = threading.Thread(target=self._run, name='arduino-uart', daemon=True)
 
     def start(self):
